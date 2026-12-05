@@ -22,13 +22,14 @@ Contracts, ownership, and acceptance criteria: [AGENTS.md](AGENTS.md). Each stre
 
 ### Stream 1 — Financial Engine (`ws/financial-engine`)
 Owns `engine.py`, `service.py`, `data/seed.json`, `data/requirements.json`. Depends on nothing.
-- [ ] `service.py`: `CashPilotService` implementing `Service` and `ReadOnlyTools` as a thin facade over `CashEngine` (no logic rewrite).
-- [ ] Seven read-only tools with the JSON shapes in AGENTS.md; `read_document` rejects path traversal.
-- [ ] `PlanView` with per-payment `discount_cents`, `avoided_cost_cents`, cited evidence; `deferred` entries with a reason (over capacity, over single-payment limit, no avoidable cost).
-- [ ] `plan_id` content hash; `execute(plan_id, run_key)` using the existing atomic, idempotent executor.
-- [ ] Scenarios: `baseline` and at least one obligation scenario that visibly changes the plan (tune the amount against the seed data); `reset()`.
-- [ ] Tests per the Engine acceptance criteria; existing 5 tests stay green.
-- [ ] Stretch: record scenario changes in an audit table.
+- [x] `service.py`: `CashPilotService` implementing `Service` and `ReadOnlyTools` as a thin facade over `CashEngine` (no logic rewrite).
+- [x] Seven read-only tools with the JSON shapes in AGENTS.md; `read_document` rejects path traversal.
+- [x] `PlanView` with per-payment `discount_cents`, `avoided_cost_cents`, cited evidence; `deferred` entries with a reason (over capacity, over single-payment limit, no avoidable cost).
+- [x] `plan_id` content hash; `execute(plan_id, run_key)` using the existing atomic, idempotent executor.
+- [x] Scenarios: `baseline` and at least one obligation scenario that visibly changes the plan (tune the amount against the seed data); `reset()`.
+- [x] Tests per the Engine acceptance criteria; existing 5 tests stay green.
+- [x] Stretch: record scenario changes in an audit table (`scenario_audit`, `CashPilotService.scenario_history()`).
+- Notes: scenarios are `baseline`, `payroll_run` (obligation $4,000), `customer_receipt` (+$6,000 cash, applied once). `payroll_run` is rejected with a `ValidationError` once cash after execution cannot protect it ($11,650 < reserve + $4,000), so demo step 5 should apply it before executing; after executing use `customer_receipt` to replan (pays EQUIP-001). `CashPilotService(db_path=":memory:")` is thread-safe (lock + `check_same_thread=False`).
 
 ### Stream 2 — AI Agent Intelligence (`ws/agent`)
 Owns `src/cashpilot/agent/`, `data/documents/`. Depends on the frozen `ReadOnlyTools` and `Requirement` only.
