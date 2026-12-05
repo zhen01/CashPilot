@@ -16,8 +16,8 @@ Contracts, ownership, and acceptance criteria: [AGENTS.md](AGENTS.md). Each stre
 - [x] Baseline verified: clean tree, `main` == `origin/main`, 5 engine tests passing.
 - [x] Shared contracts in `src/cashpilot/contracts.py` plus `tests/test_contracts.py`.
 - [x] Worktrees created: `~/CashPilot-worktrees/{financial-engine,agent,frontend}`.
-- [ ] Merge `ws/financial-engine`, `ws/agent`, `ws/frontend` in order; resolve change requests.
-- [ ] End-to-end scripted run from a fresh DB; update `README.md` with run steps and preview URL.
+- [x] Merge `ws/financial-engine`, `ws/agent`, `ws/frontend` into `integration/mvp` (152 tests passing, incl. Streamlit AppTest).
+- [x] End-to-end scripted run (payroll_run -> plan -> execute -> customer_receipt -> replan -> execute); README updated.
 - [ ] Rehearse the demo script (below).
 
 ### Stream 1 — Financial Engine (`ws/financial-engine`)
