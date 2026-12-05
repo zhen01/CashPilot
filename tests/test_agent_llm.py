@@ -76,7 +76,7 @@ def test_llm_failure_becomes_warning_not_exception(tmp_path):
     events = []
     result = LLMAgent(client=FakeClient([ConnectionError("network down")])).run(tools, events.append)
     assert result.mode == "llm" and result.requirements == ()
-    assert any(e.kind == "warning" and "network down" in e.content for e in events)
+    assert any(e.kind == "warning" and "(network)" in e.content and "network down" not in e.content for e in events)
 
 
 def test_missing_sdk_or_key_is_a_warning(tmp_path, monkeypatch):
@@ -91,7 +91,7 @@ def test_llm_failure_falls_back_to_replay_with_honest_mode(tmp_path):
     agent = build_agent(client=FakeClient([TimeoutError("slow")]))
     result = agent.run(tools)
     assert result.mode == "replay"
-    assert any("slow" in w for w in result.warnings) and any("Falling back" in w for w in result.warnings)
+    assert any("(timeout)" in w for w in result.warnings) and any("Falling back" in w for w in result.warnings)
     assert dict(engine.plan(list(result.requirements)).payments) == BASELINE_PLAN
     steps = [e.step for e in result.trace]
     assert steps == list(range(1, len(steps) + 1))

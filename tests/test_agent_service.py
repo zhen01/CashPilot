@@ -100,7 +100,7 @@ def test_llm_agent_with_fake_client_on_service(service):
 def test_llm_failure_reports_replay_mode_with_warning(service):
     result = build_agent(client=FakeClient([ConnectionError("offline")])).run(ReadOnlyProxy(service))
     assert result.mode == "replay"
-    assert any("offline" in w for w in result.warnings) and any("Falling back" in w for w in result.warnings)
+    assert any("(network)" in w for w in result.warnings) and any("Falling back" in w for w in result.warnings)
     assert [p["invoice_id"] for p in service.plan(list(result.requirements))["payments"]] == BASELINE_IDS
 
 

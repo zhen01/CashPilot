@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from ..contracts import AgentResult, ReadOnlyTools, TraceEvent
 from ..engine import Requirement
+from .connection import classify_error, make_client
 from .parsing import find_invoice_line, is_verified, quarantine_message, resolve_invoice, trust_map
 from .tools import TOOL_SCHEMAS, ToolDispatcher
 from .trace import Tracer
@@ -55,6 +56,11 @@ _STR_FIELDS = ("invoice_id", "document_id", "evidence", "due_date")
 _HAS_CORROBORATION = "corroborated_by" in {f.name for f in fields(Requirement)}
 
 
+def _secrets_of(client: Any) -> tuple[str, ...]:
+    key = getattr(client, "api_key", None)
+    return (key,) if isinstance(key, str) and key else ()
+
+
 def _get(obj: Any, name: str, default: Any = None) -> Any:
     return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
 
@@ -70,19 +76,38 @@ class LLMAgent:
     mode = "llm"
 
     def __init__(self, client: Any | None = None, model: str | None = None,
-                 max_steps: int = DEFAULT_MAX_STEPS, fallback: Any | None = None):
+                 max_steps: int = DEFAULT_MAX_STEPS, fallback: Any | None = None,
+                 api_key: str | None = None, allow_env: bool = True):
         if max_steps < 1:
             raise ValueError("max_steps must be at least 1")
         self._client = client
+        self._client_error: BaseException | None = None
+        self._allow_env = allow_env
         self.model = model or os.environ.get("CASHPILOT_MODEL") or DEFAULT_MODEL
         self.max_steps = max_steps
         self.fallback = fallback
+        key = api_key.strip() if isinstance(api_key, str) else ""
+        if client is None and key:
+            # The key lives only inside the client object; it is never stored on the agent.
+            # An explicit key means OPENAI_API_KEY is never consulted.
+            self._allow_env = False
+            try:
+                self._client = make_client(key)
+            except Exception as exc:  # e.g. SDK not installed; surfaced as a warning at run time
+                self._client_error = exc
+
+    def __repr__(self) -> str:
+        return f"LLMAgent(model={self.model!r}, max_steps={self.max_steps}, api_key=<redacted>)"
+
+    __str__ = __repr__
 
     def _get_client(self) -> Any:
+        if self._client_error is not None:
+            raise self._client_error
         if self._client is None:
-            from openai import OpenAI  # lazy: the SDK is optional
-
-            self._client = OpenAI(api_key=os.environ["OPENAI_API_KEY"], timeout=30.0, max_retries=1)
+            if not self._allow_env or not os.environ.get("OPENAI_API_KEY"):
+                raise RuntimeError("no OpenAI API key is configured")
+            self._client = make_client(os.environ["OPENAI_API_KEY"])
         return self._client
 
     def run(self, tools: ReadOnlyTools,
@@ -91,9 +116,15 @@ class LLMAgent:
         documents: dict[str, str] = {}
         trust: dict[str, str] = {}
         try:
-            requirements = self._loop(ToolDispatcher(tools), tracer, documents, trust)
+            client = self._get_client()
+            tracer.secrets = _secrets_of(client)
+            requirements = self._loop(client, ToolDispatcher(tools), tracer, documents, trust)
         except Exception as exc:  # LLM, network, or SDK failure: never raise into the UI
-            tracer.warn(f"LLM agent failed: {type(exc).__name__}: {exc}")
+            if isinstance(exc, RuntimeError) and "no OpenAI API key" in str(exc):
+                tracer.warn("No OpenAI API key is configured, so the LLM is unavailable.")
+            else:
+                code, message = classify_error(exc)
+                tracer.warn(f"LLM unavailable ({code}): {message}")
             requirements = None
         mode = "llm"
         if requirements is None:
@@ -108,9 +139,8 @@ class LLMAgent:
         tracer.emit("final", f"Proposed {len(requirements)} requirement(s) for engine validation.")
         return AgentResult(tuple(requirements), tuple(tracer.events), mode, tuple(tracer.warnings))
 
-    def _loop(self, dispatcher: ToolDispatcher, tracer: Tracer,
+    def _loop(self, client: Any, dispatcher: ToolDispatcher, tracer: Tracer,
               documents: dict[str, str], trust: dict[str, str]) -> list[Requirement] | None:
-        client = self._get_client()
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": "Investigate all outstanding invoices and return the requirements JSON."},

@@ -52,6 +52,14 @@ Owns `src/cashpilot/agent/`, `data/documents/`. Depends on the frozen `ReadOnlyT
 - Dependency on Engine: until `list_documents` emits `trust`, the real service looks all-unverified, so MKT-001 (contract plus notice) is refused by the agent. Tests inject `trust` in the proxy; one test skips until Engine lands. `corroborated_by` is used only via feature check; the replay agent never needs it (a verified source is used directly), the LLM validation is tested with a stand-in dataclass.
 - Not verified: the real `openai` SDK path (package not installed in the shared venv, `OPENAI_API_KEY` not set). Only the injected-client path ran.
 
+#### Phase 4 (BYOK OpenAI)
+- [x] `build_agent(client=None, *, api_key=None, model=None, allow_env=True)`; `LLMAgent(client, model, max_steps, fallback, api_key, allow_env)`. An explicit key builds the client from that key only and never reads `OPENAI_API_KEY`. `api_key=None` + `allow_env=False` is always `ReplayAgent`. Blank/whitespace keys count as no key.
+- [x] `agent/connection.py`: `SUPPORTED_MODELS`, `ConnectionResult(ok, code, message)`, `test_connection(api_key, model, client=None)` (one 1-token chat completion, 10s timeout, never raises), `classify_error(exc) -> (code, message)`. Codes: ok, empty_key, invalid_key, permission_denied, model_not_found, rate_limited (quota wording for `insufficient_quota`), timeout, network, unknown. Messages are fixed strings, never provider text.
+- [x] Key hygiene: the key lives only in the client object (the agent keeps no copy; `__repr__`/`__str__` redact). `Tracer` scrubs the client's key from every event, argument, and warning. Run-time API failures become `warning` events `LLM unavailable (<code>): <friendly message>`, then fallback to replay (`mode="replay"`).
+- [x] `tests/test_agent_connection.py` (real `openai` exception classes built offline; sentinel key never appears in results, traces, warnings, repr/str, or caplog; `allow_env=False` ignores the env key; two agents do not leak into each other).
+- Note: `test_connection` is marked `__test__ = False` so importing it into a pytest module is not collected as a test.
+- Not verified: a real call to OpenAI (no key or network in the workspace).
+
 ### Stream 3 — Frontend & User Experience (`ws/frontend`)
 Owns `app/`. Depends on `Service` and `Agent`; starts on stubs.
 - [x] `app/stubs.py`, `app/fixtures/trace.json`, `app/wiring.py` (single swap point for real vs stub).
