@@ -42,12 +42,13 @@ Owns `src/cashpilot/agent/`, `data/documents/`. Depends on the frozen `ReadOnlyT
 
 ### Stream 3 — Frontend & User Experience (`ws/frontend`)
 Owns `app/`. Depends on `Service` and `Agent`; starts on stubs.
-- [ ] `app/stubs.py`, `app/fixtures/trace.json`, `app/wiring.py` (single swap point for real vs stub).
-- [ ] `app/streamlit_app.py`: dashboard, mode badge, live trace (via `on_event`), evidence table, plan with deferred reasons, Approve and Execute, ledger, scenario selector and Reset.
-- [ ] Session-state flow that blocks Execute until a plan exists and has been approved; shows errors as messages.
-- [ ] `AppTest` coverage of the full demo path.
-- [ ] Verified through the Coder preview URL (port 8501) with sharing instructions noted for the Lead.
+- [x] `app/stubs.py`, `app/fixtures/trace.json`, `app/wiring.py` (single swap point for real vs stub).
+- [x] `app/streamlit_app.py`: dashboard, mode badge, live trace (via `on_event`), evidence table, plan with deferred reasons, Approve and Execute, ledger, scenario selector and Reset.
+- [x] Session-state flow that blocks Execute until a plan exists and has been approved; shows errors as messages.
+- [x] `AppTest` coverage of the full demo path.
+- [x] Verified through the Coder preview URL (port 8501): `PYTHONPATH=src ~/CashPilot/.venv/bin/streamlit run app/streamlit_app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true --server.enableCORS false --server.enableXsrfProtection false`; URL is `$VSCODE_PROXY_URI` with `{{port}}`=8501. Lead: share/make the port public in the Coder UI for judges.
 - [ ] Stretch: before/after cash chart; "why not paid" explanations.
+- Notes: `app/wiring.py` is the only swap point (`CASHPILOT_FORCE_STUBS=1` forces stubs; tests do). It calls `CashPilotService()` with no arguments and `build_agent()`. The stub agent reports `mode="stub"`; UI badge supports `llm`/`replay`/`stub`. The UI passes the agent a read-only view and filters requirements to still-outstanding invoices before `plan()` (engine needs exactly one per outstanding invoice).
 
 ## 3. Demo script (target 3 minutes)
 1. Dashboard: $25,000 cash, $10,000 reserve, five invoices.
@@ -59,6 +60,9 @@ Owns `app/`. Depends on `Service` and `Agent`; starts on stubs.
 
 ## Change requests
 _Add a line: `[from stream] → [owner]: what and why`. Owners tick it off when done._
+
+- [frontend] → Engine: `CashPilotService` must be usable from Streamlit's per-run script threads (sqlite3 connections are thread-bound; the stub opens a connection per call) and constructible with no arguments (default DB path). Scenario names are read from `list_scenarios()`; the demo works best if one scenario is applicable after the baseline execution (cash $11,650 only allows obligations up to $1,650 without the engine rejecting it).
+- [frontend] → Agent: `AgentResult.mode` is `llm|replay`; the stub uses `stub` (UI shows whichever it gets). `build_agent()` should accept being called once per session and tolerate the UI passing a read-only proxy of the service (7 methods only).
 
 ## Open items for the user
 - LLM provider and key: the code assumes `OPENAI_API_KEY` (`openai` is already in the `app` extra). Without it, only replay mode runs.
