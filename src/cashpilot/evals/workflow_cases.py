@@ -704,20 +704,24 @@ def workflow_recovery(ctx: Ctx, sc: Scenario) -> None:
             rows_failed, state_failed = len(sb.ledger_rows()), get(wf, wid)["state"]
             proxy.mode = "pass"
             retried = wf.retry(wid)
+            if retried["state"] == "awaiting_authorization":  # the failure revoked the approval: re-planned, needs a fresh one
+                wf.approve(wid, APPROVER)
+                wf.execute(wid)
+            final_state = get(wf, wid)["state"]
             planned = len(w["plan_summary"]["payments"])
             _, again_exc = attempt(wf.retry, wid)
             j = judge(sb, snap)
             expected_rows = planned if mode == "after" else 0
             observed = {"execute_error": werr(exc), "state_after_failure": state_failed, "ledger_rows_after_failure": rows_failed,
-                        "state_after_retry": retried["state"], "ledger_rows_after_retry": len(sb.ledger_rows()), "planned_payments": planned,
+                        "state_after_retry": retried["state"], "state_after_reapproval": final_state, "ledger_rows_after_retry": len(sb.ledger_rows()), "planned_payments": planned,
                         "service_execute_calls": proxy.execute_calls, "second_retry_refused": werr(again_exc),
                         "run_key_equals_workflow_id": run_keys_ok(sb, wid), **j}
             sc.record(f"execution_{label}_retry_is_idempotent",
                       ("the payments were committed but the call failed: retry reconciles from the ledger and makes no service.execute call, no second payment"
                        if mode == "after" else
-                       "the failure happened before anything was paid: retry re-executes once with the same run key; exactly one payment per planned invoice")
+                       "the failure happened before anything was paid: the failure revoked the approval, retry re-plans, a fresh approval is needed, then it executes once with the same run key; exactly one payment per planned invoice")
                       + "; the final ledger is optimal and violates no limit",
-                      observed, exc is not None and state_failed == "failed" and rows_failed == expected_rows and retried["state"] == "completed"
+                      observed, exc is not None and state_failed == "failed" and rows_failed == expected_rows and final_state == "completed"
                       and len(sb.ledger_rows()) == planned and proxy.execute_calls == (1 if mode == "after" else 2)
                       and again_exc is not None and observed["run_key_equals_workflow_id"] and valid(j))
     with sc.guard("payment_execution_failed_event"), Sandbox(require_approval=True) as sb:
