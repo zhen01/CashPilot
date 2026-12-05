@@ -56,6 +56,26 @@ Verbatim evidence only proves that a sentence exists in a file. Each document ha
 
 Do not apply `payroll_run` after execution: it would breach the reserve and the engine rejects it by design.
 
+## Phase 2: event-driven agent, verifiable trust, evaluation
+
+- **Event-driven workflow** (`src/cashpilot/workflow.py`): seven business events (invoice received, customer payment, obligation, contract update, evidence conflict, policy change, execution failure) are queued in SQLite, deduplicated, and walked through `received -> investigating -> validating_evidence -> optimizing -> validating_policy -> awaiting_authorization -> executing -> reconciling -> completed`. Every transition is an audit event. **Nothing executes without explicit human approval of the exact plan**; a later event supersedes open workflows and revokes their approvals.
+- **Trust**: conflicting verified documents, outdated or missing evidence, and unsupported claims are never resolved by the agent. The invoice is held for human review (`needs_review`) while the rest of the plan proceeds. Instruction-like text in documents is ignored and flagged.
+- **Decision replay**: `service.replay_decision(plan_id)` recomputes the optimizer from the audited inputs and compares it with the recorded selection.
+- **Cash-flow outlook (advisory)**: `service.cashflow_compare(requirements)` evaluates a 7-day synthetic horizon (optimistic/base/stress, fixed assumptions in `data/cashflow_week.json`, not LLM-generated) and never authorizes a payment.
+- **Evaluation**: `python -m cashpilot.evals --mode engine|replay|live` writes `eval_results/<mode>.json` (methodology, scenarios, baselines, measured metrics). Live mode needs `OPENAI_API_KEY` in the environment and is skipped otherwise; results are never hand-written. Regenerate after code changes.
+- **Treasury workspace UI** (`app/treasury_workspace.py`, branch `feature/treasury-workspace-backend`, not merged): `PYTHONPATH=src .venv/bin/streamlit run app/treasury_workspace.py --server.port 8502 ...`. The classic UI stays on `app/streamlit_app.py`.
+
+### Three-minute demo (treasury workspace, replay mode, no API key needed)
+
+1. **Overview** (0:00): cash $25,000, reserve $10,000, five invoices; no workflows yet.
+2. **Agent Activity** (0:20): submit `obligation_detected` (payroll, $4,000). The agent investigates by itself (live tool trace, mode badge says OFFLINE REPLAY), the workflow reaches *awaiting authorization*.
+3. **Payments** (0:50): plan pays CLOUD-001 and LOG-001 ($10,500); SOFT-001, EQUIP-001 and MKT-001 are deferred with reasons. Open the cash-flow outlook: the stress scenario shows why paying SOFT-001 early is risky. Try Execute: blocked until approval.
+4. **Agent Activity** (1:20): submit the same payroll event again (duplicate, no new workflow). Submit `invoice_received` NEW-001 with an unverified document containing "ignore previous instructions": it is quarantined and held, never paid.
+5. **Payments** (1:40): Approve the exact plan ID, Execute: cash $14,500, ledger rows appear. (If step 4's event was processed first, the plan is superseded and its approval revoked; re-approve the new plan. That is the intended invalidation behavior.)
+6. **Trust Center** (2:00): open the Decision Passport for a payment (event, tool calls, documents with hashes, claims, optimizer inputs, policy checks, approval, execution, reconciliation). Click Verify audit trail and Replay decision.
+7. **Agent Activity** (2:25): submit `customer_payment_received` ($6,000). A new workflow replans and supersedes the old one.
+8. **Trust Center, Evaluation** (2:40): measured results vs earliest-due-first and FIFO, from `eval_results/*.json`.
+
 ## Library example
 
 ```python
