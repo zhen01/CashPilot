@@ -18,7 +18,7 @@ import uuid
 
 from .audit import AuditStore, canonical as canonical_json, sha256_hex
 from .contracts import READ_ONLY_TOOL_NAMES, ReadOnlyTools
-from .engine import DATA_DIR, CashEngine, Plan, Requirement, ValidationError
+from .engine import DATA_DIR, CashEngine, Plan, Requirement, ValidationError, solve_selection
 
 JsonDict = dict
 
@@ -938,6 +938,68 @@ class CashPilotService:
         return self._mutate("update_policy", "policy_updated", {"min_reserve_cents": min_reserve_cents,
                                                "max_single_payment_cents": max_single_payment_cents}, action)
 
+    def replay_decision(self, plan_id: str) -> JsonDict:
+        """Recompute the optimizer from the audited `plan_created` inputs alone and compare with what was recorded.
+
+        Uses only the audit store (so it works after a restart). `integrity` carries the chain verification; a failed
+        chain is reported as a difference. Extra keys beyond the contract: `plan_id`, `event_id`, `integrity`.
+        """
+        with self._lock:
+            events = self._audit.events()
+            integrity = self._audit.verify()
+        event = next((e for e in reversed(events) if e["event_type"] == "plan_created" and e["plan_id"] == plan_id), None)
+        if event is None:
+            raise ValidationError("unknown plan_id: no plan_created event recorded")
+        differences: list[str] = []
+        if not integrity["ok"]:
+            differences.append(f"audit chain failed verification at seq {integrity['first_bad_seq']}: {integrity['reason']}")
+        recorded_selected: list[str] = []
+        recomputed_selected: list[str] = []
+        objective_recorded = objective_recomputed = None
+        try:
+            out, constraints = event["outputs"], event["outputs"]["constraints"]
+            recorded_selected = sorted(item["invoice_id"] for item in out["selected"])
+            objective_recorded = out["estimated_avoided_cost_cents"]
+            limit = constraints["max_single_payment_cents"]
+            capacity = max(0, constraints["cash_cents"] - constraints["reserve_cents"] - constraints["upcoming_obligation_cents"])
+            if constraints["spendable_cents"] != capacity:
+                differences.append(f"recorded spendable {constraints['spendable_cents']} != recomputed capacity {capacity}")
+            by_id = {c["invoice_id"]: c for c in out["candidates"]}
+            if len(by_id) != len(out["candidates"]):
+                differences.append("recorded candidates contain duplicate invoices")
+            eligible = []
+            for c in out["candidates"]:
+                is_eligible = c["amount_cents"] <= limit and c["score_cents"] > 0
+                if bool(c["eligible"]) != is_eligible:
+                    differences.append(f"{c['invoice_id']}: recorded eligible={c['eligible']} but amount/score imply {is_eligible}")
+                if is_eligible:
+                    eligible.append((c["invoice_id"], c["amount_cents"], c["score_cents"]))
+            chosen = solve_selection(eligible, capacity)
+            recomputed_selected = sorted(c[0] for c in chosen)
+            objective_recomputed = sum(c[2] for c in chosen)
+            for item in out["selected"]:
+                candidate = by_id.get(item["invoice_id"])
+                if candidate is None:
+                    differences.append(f"{item['invoice_id']}: selected but not among the recorded candidates")
+                elif candidate["amount_cents"] != item["amount_cents"]:
+                    differences.append(f"{item['invoice_id']}: selected amount {item['amount_cents']} != candidate amount {candidate['amount_cents']}")
+            recorded_total = sum(item["amount_cents"] for item in out["selected"])
+            if recorded_total != out["total_cents"]:
+                differences.append(f"recorded total {out['total_cents']} != sum of selected amounts {recorded_total}")
+            if recorded_total > capacity:
+                differences.append(f"recorded selection {recorded_total} exceeds protected capacity {capacity}")
+            if out["cash_after_cents"] != constraints["cash_cents"] - out["total_cents"]:
+                differences.append("recorded cash_after does not equal cash minus total")
+            if recorded_selected != recomputed_selected:
+                differences.append(f"selected invoices differ: recorded {recorded_selected} vs recomputed {recomputed_selected}")
+            if objective_recorded != objective_recomputed:
+                differences.append(f"objective differs: recorded {objective_recorded} vs recomputed {objective_recomputed}")
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            differences.append(f"recorded plan_created is malformed ({type(exc).__name__}: {exc})")
+        return {"matches": not differences, "recorded_selected": recorded_selected, "recomputed_selected": recomputed_selected,
+                "objective_recorded": objective_recorded, "objective_recomputed": objective_recomputed,
+                "differences": differences, "plan_id": plan_id, "event_id": event["event_id"], "integrity": integrity}
+
     def record_audit_event(self, event_type: str, **fields) -> JsonDict:
         """Allow-listed passthrough to the audit store for workflow_*, approval_invalidated and evaluation_* events."""
         if not isinstance(event_type, str) or not (event_type.startswith(("workflow_", "evaluation_"))
@@ -1057,7 +1119,11 @@ class CashPilotService:
 
         run_events = [e for e in same if e["run_id"] == pay["run_id"]]
         invoice_id = pay["outputs"]["invoice_id"]
-        trigger = next((e for e in run_events if e["event_type"] == "run_started"), None)
+        run_started = next((e for e in run_events if e["event_type"] == "run_started"), None)
+        parent = next((e for e in events if run_started and e["event_id"] == run_started["parent_event_id"]), None)
+        trigger = parent if parent and parent["event_type"] == "workflow_event_received" else run_started
+        workflow = [e for e in run_events if e["event_type"] == "workflow_transition"]
+        invalidations = [e for e in same if e["event_type"] == "approval_invalidated" and e["plan_id"] == pay["plan_id"]]
         tool_calls = [e for e in run_events if e["event_type"] in ("tool_call", "tool_result", "tool_error")]
         claims = [e for e in run_events if e["event_type"] == "claim_decision" and e["inputs"].get("invoice_id") == invoice_id]
         plan_event, approval = latest("plan_created"), latest("plan_approved")
@@ -1073,6 +1139,8 @@ class CashPilotService:
                     "optimizer": plan_event, "policy_checks": policy, "approval": approval, "execution": pay,
                     "reconciliation": reconciliation}
         missing = [name for name, value in recorded.items() if not value]
+        # Extras: not required for `complete` (a manual run has no workflow and most plans are never invalidated).
+        recorded.update({"run": run_started, "workflow": workflow, "invalidations": invalidations})
         if not integrity["ok"]:
             missing.append("integrity")
         return {

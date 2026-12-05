@@ -54,7 +54,7 @@ def test_every_executed_payment_has_complete_passport(svc):
         json.dumps(passport)
         assert passport["complete"] is True and passport["missing"] == []
         assert passport["integrity"]["ok"] is True
-        assert set(passport["recorded"]) == set(TEN)
+        assert set(passport["recorded"]) == set(TEN) | {"run", "workflow", "invalidations"}
         recorded = passport["recorded"]
         assert recorded["trigger"]["event_type"] == "run_started" and recorded["tool_calls"]
         assert recorded["optimizer"]["event_type"] == "plan_created" and recorded["approval"]["actor"] == "demo-session:t1"
