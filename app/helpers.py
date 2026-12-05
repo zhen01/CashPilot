@@ -194,3 +194,17 @@ def payment_reason(p: dict) -> str:
     if other > 0:
         parts.append(f"avoids {dollars(other)} in documented late fees or operational loss")
     return "Paid now because it " + " and ".join(parts) + "." if parts else "Paid now."
+
+
+def friendly_engine_error(label: str, message: str) -> str:
+    """Readable text for engine rejections; unknown messages are passed through unchanged."""
+    low = message.lower()
+    if "approval required" in low:
+        return (f"{label} blocked: this plan has no recorded approval. Approve the plan first. "
+                "The attempt was recorded in the audit trail.")
+    if "changed" in low and "evidence" in low or "missing required evidence" in low or "source document" in low:
+        return (f"{label} blocked: a source document changed or went missing since the plan was made. "
+                "The attempt was recorded in the audit trail. Run the agent and plan again.")
+    if "stale" in low:
+        return f"{label} blocked: the plan is stale because the financial state changed. Create a new plan."
+    return f"{label} was rejected by the engine: {message}"
