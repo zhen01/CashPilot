@@ -310,3 +310,97 @@ def test_settings_states_that_execution_always_needs_approval(ws):
     go(ws, "Settings")
     shown = everything(ws).lower()
     assert "explicit approval" in shown and "sandbox" in shown
+
+
+def test_invalid_event_is_stored_as_rejected_with_its_reason(ws):
+    go(ws, "Agent Activity")
+    ws.selectbox(key="event_type").select("invoice_received").run()
+    ws.text_input(key="ev_invoice_received_invoice_id").set_value("bad id!").run()
+    ws.text_input(key="ev_invoice_received_vendor").set_value("Some vendor").run()
+    ws.text_input(key="ev_invoice_received_amount").set_value("10.00").run()
+    press(ws, "ws_submit_event")
+    assert any("rejected" in e.value and "invoice_id has unsupported characters" in e.value for e in ws.error)
+    assert not workflows(ws)
+    (event,) = ws.session_state.workflow.list_events()
+    assert event["status"] == "rejected" and "unsupported characters" in event["reason"]
+    rows = [d.value for d in ws.dataframe]
+    assert any("rejected" in set(r["Status"]) and "unsupported characters" in " ".join(r["Reason"]) for r in rows if "Status" in r)
+    assert "workflow_event_rejected" in audit_types(ws)
+
+
+def test_amount_must_be_positive_before_anything_is_submitted(ws):
+    go(ws, "Agent Activity")
+    ws.selectbox(key="event_type").select("obligation_detected").run()
+    press(ws, "ws_submit_event")  # default amount is 0.00
+    assert any("Cannot submit" in e.value for e in ws.error)
+    assert not ws.session_state.workflow.list_events()
+
+
+def test_verified_toggle_is_a_labelled_demo_control_off_by_default(ws):
+    go(ws, "Agent Activity")
+    ws.selectbox(key="event_type").select("invoice_received").run()
+    ws.checkbox(key="ev_invoice_received_attach").check().run()
+    box = ws.checkbox(key="ev_invoice_received_verified")
+    assert box.value is False
+    assert box.label == "Register as verified source — simulates a reviewed registry change; demo only"
+
+
+def test_agent_failure_is_a_failed_workflow_that_can_be_retried(ws, monkeypatch):
+    import wiring
+    from cashpilot.agent import ReplayAgent
+
+    class Flaky(ReplayAgent):
+        calls = 0
+
+        def run(self, tools, on_event=None, context=None):
+            Flaky.calls += 1
+            if Flaky.calls == 1:
+                raise RuntimeError("model timed out")
+            return super().run(tools, on_event, context)
+
+    monkeypatch.setattr(wiring, "make_agent", lambda api_key=None, model=None: (Flaky(), "agent"))
+    submit_preset(ws, "obligation_detected", "Payroll run")
+    wf = workflows(ws)[-1]
+    assert wf["state"] == "failed" and wf["error"]
+    go(ws, "Agent Activity")
+    assert "model timed out" in everything(ws)
+    press(ws, f"ws_retry_{wf['workflow_id']}")
+    assert [w for w in workflows(ws) if w["workflow_id"] == wf["workflow_id"]][0]["state"] == "awaiting_authorization"
+    assert not ws.session_state.service.get_ledger()
+
+
+def test_failed_execution_event_marks_the_workflow_failed_and_starts_a_fresh_one(ws):
+    payroll_to_plan(ws)
+    press(ws, "ws_approve")
+    press(ws, "ws_execute")
+    first = workflows(ws)[0]["workflow_id"]
+    submit_preset(ws, "payment_execution_failed")
+    states = {w["workflow_id"]: w for w in workflows(ws)}
+    assert states[first]["state"] == "failed" and states[first]["error"]["code"] == "payment_execution_failed"
+    assert any(w["state"] == "awaiting_authorization" for w in states.values())
+    go(ws, "Overview")
+    assert "failed" in everything(ws).lower()
+
+
+def test_proceed_excluding_with_nothing_left_to_plan_stays_in_review_and_says_so(ws, no_requirements_agent):
+    submit_preset(ws, "obligation_detected", "Payroll run")
+    wf = workflows(ws)[-1]
+    go(ws, "Agent Activity")
+    ws.radio(key=f"resolve_{wf['workflow_id']}").set_value("proceed_excluding").run()
+    press(ws, f"ws_resolve_{wf['workflow_id']}")
+    after = [w for w in workflows(ws) if w["workflow_id"] == wf["workflow_id"]][0]
+    assert after["state"] == "needs_review" and len(after["history"]) > len(wf["history"])
+    assert any("still needs review" in w.value for w in ws.warning)
+    assert "workflow_review_resolved" in audit_types(ws)
+    assert not ws.session_state.service.get_ledger()
+
+
+def test_workflow_rejections_are_readable_messages():
+    from helpers import friendly_workflow_error
+
+    text = friendly_workflow_error("Execution", "plan_stale: financial state changed since the plan was created; retry to replan")
+    assert text.startswith("Execution blocked (plan_stale)") and "Nothing was paid" in text
+    text = friendly_workflow_error("Execution", "execution failed (reserve_breach): protected cash")
+    assert "reserve" in text and "Nothing was paid" in text
+    assert "approval" in friendly_workflow_error("Execution", "approval_required: no approval").lower()
+    assert "Traceback" not in friendly_workflow_error("X", "something odd")

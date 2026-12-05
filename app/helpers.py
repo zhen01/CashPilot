@@ -283,3 +283,33 @@ def latest_plan_event(events: list[dict], plan_id: str | None) -> dict | None:
     if not plan_id:
         return None
     return next((e for e in reversed(events) if e.get("event_type") == "plan_created" and e.get("plan_id") == plan_id), None)
+
+
+WORKFLOW_ERRORS = {
+    "approval_required": "this plan has no valid approval. Approve the exact plan first; nothing was paid.",
+    "approval_invalidated": "the approval no longer applies to the current plan because inputs changed. Nothing was paid; "
+                            "regenerate the plan and approve it again.",
+    "plan_stale": "the financial state changed after this plan was created. Nothing was paid; retry the workflow to replan.",
+    "evidence_changed": "a source document changed since planning. Nothing was paid; retry the workflow to replan.",
+    "missing_evidence": "required evidence is missing for a planned payment. Nothing was paid.",
+    "reserve_breach": "the payment would breach the protected cash reserve. Nothing was paid.",
+    "unverified_source": "a payment rests on an unverified source. Nothing was paid.",
+    "reconciliation_failed": "the ledger does not match the approved plan after execution. Manual review is needed.",
+    "partial_execution": "the ledger holds only some of the planned payments. Manual review is needed; nothing was re-paid.",
+    "execution_error": "the sandbox execution failed. Cash is unchanged.",
+}
+
+
+def friendly_workflow_error(label: str, message: str) -> str:
+    """Readable text for workflow/engine rejections. Messages start with a stable code (``plan_stale: ...``)."""
+    text = str(message)
+    match = re.match(r"^([a-z_ ]+?)(?: \(([a-z_]+)\))?:\s*(.*)$", text, re.DOTALL)
+    if match:
+        code = match.group(2) or match.group(1)
+        detail = match.group(3)
+        if code in WORKFLOW_ERRORS:
+            suffix = f" ({detail})" if detail and match.group(1) not in WORKFLOW_ERRORS else ""
+            return f"{label} blocked ({code}): {WORKFLOW_ERRORS[code]}{suffix}"
+    if "has replaced this one" in text:
+        return f"{label} blocked: a newer workflow has replaced this one. {text}"
+    return friendly_engine_error(label, text)

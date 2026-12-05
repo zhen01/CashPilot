@@ -13,9 +13,17 @@ import wiring  # noqa: E402
 from treasury_support import PAGES, go, open_workspace, press, submit_preset, workflows
 
 
+class LiveFake(FakeLLM):
+    mode = "llm"  # how the workflow engine recognises an agent that was asked to go live
+
+
+class LiveFailing(FailingLLM):
+    mode = "llm"
+
+
 @pytest.fixture
 def byok(monkeypatch):
-    state = {"agent": lambda key, model: FakeLLM(key, model), "built": []}
+    state = {"agent": lambda key, model: LiveFake(key, model), "built": []}
     original = wiring.make_agent
 
     def make_agent(api_key=None, model=None):
@@ -51,7 +59,7 @@ def test_live_agent_is_labelled_live_only_when_it_really_ran_live(monkeypatch, t
 
 @pytest.mark.parametrize("reason", ["LLM unavailable (invalid_key): falling back to offline replay"])
 def test_live_requested_but_replay_ran_says_so_with_the_reason(monkeypatch, tmp_path, byok, reason):
-    byok["agent"] = lambda key, model: FailingLLM(reason + f" [{key}]")
+    byok["agent"] = lambda key, model: LiveFailing(reason + f" [{key}]")
     at = enter_key(open_workspace(monkeypatch, tmp_path))
     submit_preset(at, "obligation_detected", "Payroll run")
     (wf,) = workflows(at)

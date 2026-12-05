@@ -20,11 +20,13 @@ import streamlit_app as legacy  # session bootstrap, BYOK panel, passport render
 import theme
 import wiring
 from cashpilot.contracts import EVENT_TYPES, Auditable, Treasury
+from cashpilot.engine import ValidationError
 from helpers import (
     ATTENTION_STATES,
     EVAL_MODES,
     dollars,
     eval_dir,
+    friendly_workflow_error,
     latest_plan_event,
     load_eval_results,
     scrub,
@@ -387,26 +389,39 @@ def overview(ctx: dict) -> None:
 
 
 # --- Payments ----------------------------------------------------------------------
+def wcall(label: str, fn, *args):
+    """Call the workflow engine; rejections (``code: message``) become readable messages, never tracebacks."""
+    try:
+        return True, fn(*args)
+    except ValidationError as exc:
+        legacy.notify("error", friendly_workflow_error(label, str(exc)))
+    except Exception as exc:  # noqa: BLE001 - UI boundary
+        legacy.notify("error", f"{label} failed: {type(exc).__name__}: {exc}")
+    return False, None
+
+
 def on_approve(workflow_id: str) -> None:
-    ok, view = legacy.call("Approval", ss.workflow.approve, workflow_id, ss.identity)
+    ok, view = wcall("Approval", ss.workflow.approve, workflow_id, ss.identity)
     if ok:
         approval = (view or {}).get("approval") or {}
         legacy.notify("info", f"Approved by {approval.get('approver', ss.identity)}. The exact plan can now be executed.")
 
 
 def on_reject(workflow_id: str) -> None:
-    ok, _ = legacy.call("Rejection", lambda: ss.workflow.reject(workflow_id, ss.identity, "Rejected in the treasury workspace"))
+    ok, _ = wcall("Rejection", ss.workflow.reject, workflow_id, ss.identity, "Rejected in the treasury workspace")
     if ok:
         legacy.notify("info", "Plan rejected. No payment was made.")
 
 
 def on_execute(workflow_id: str) -> None:
-    ok, _ = legacy.call("Execution", ss.workflow.execute, workflow_id)
+    ok, result = wcall("Execution", ss.workflow.execute, workflow_id)
     if not ok:
         return
-    ok, view = legacy.call("Reloading the workflow", ss.workflow.get_workflow, workflow_id)
+    ok, view = wcall("Reloading the workflow", ss.workflow.get_workflow, workflow_id)
     if not ok:
         return
+    if (result or {}).get("replayed"):
+        legacy.notify("info", "This workflow was already executed; the recorded result was returned and nothing was paid twice.")
     if view.get("state") == "completed":
         audit_id = ((view.get("history") or [{}])[-1] or {}).get("audit_event_id")
         legacy.notify("success", f"Workflow completed (audit record {str(audit_id)[:8] if audit_id else 'n/a'}). "
@@ -561,11 +576,11 @@ def payments(ctx: dict) -> None:
 def default_values(event_type: str, ctx: dict) -> dict:
     return {
         "invoice_received": {"invoice_id": "", "vendor": "", "amount": "0.00", "attach": False, "document_id": "", "document_text": "",
-                             "trust": "unverified"},
+                             "verified": False},
         "customer_payment_received": {"amount": "0.00", "reference": ""},
         "obligation_detected": {"amount": "0.00", "label": ""},
         "contract_updated": {"document_id": "", "text": ""},
-        "evidence_conflict_detected": {"document_id": "", "text": "", "trust": "unverified"},
+        "evidence_conflict_detected": {"document_id": "", "text": "", "verified": False},
         "policy_changed": {"set_reserve": False, "min_reserve": "0.00", "set_max": False, "max_single": "0.00"},
         "payment_execution_failed": {"workflow_id": "", "reason": ""},
     }[event_type]
@@ -579,14 +594,14 @@ def presets(event_type: str, ctx: dict) -> dict[str, dict]:
         return {
             "Facilities invoice with an unverified document": {
                 "invoice_id": "FAC-001", "vendor": "Facilities contractor", "amount": "1200.00", "attach": True,
-                "document_id": "facilities_notice.md", "trust": "unverified",
+                "document_id": "facilities_notice.md", "verified": False,
                 "document_text": f"Invoice FAC-001 is due {due}. Late payment incurs a $120 fee."},
             "Invoice without any document (missing evidence)": {
                 "invoice_id": "MISC-001", "vendor": "Unknown vendor", "amount": "800.00", "attach": False,
-                "document_id": "", "document_text": "", "trust": "unverified"},
+                "document_id": "", "document_text": "", "verified": False},
             "Duplicate of an existing invoice": {
                 "invoice_id": (ctx["invoices"][0]["id"] if ctx["invoices"] else "CLOUD-001"), "vendor": "Duplicate vendor",
-                "amount": "100.00", "attach": False, "document_id": "", "document_text": "", "trust": "unverified"},
+                "amount": "100.00", "attach": False, "document_id": "", "document_text": "", "verified": False},
         }
     if event_type == "customer_payment_received":
         return {"Customer receipt": {"amount": "6000.00", "reference": "CUST-RECEIPT-1"}}
@@ -599,7 +614,7 @@ def presets(event_type: str, ctx: dict) -> dict[str, dict]:
     if event_type == "evidence_conflict_detected":
         target = (ctx["invoices"] or [{"id": "CLOUD-001"}])[0]["id"]
         return {"Verified-looking notice with a different due date": {
-            "document_id": "conflicting_notice.md", "trust": "verified",
+            "document_id": "conflicting_notice.md", "verified": True,
             "text": f"Invoice {target} is due {(as_of + timedelta(days=40)).isoformat()}. Late payment incurs a $55 fee."}}
     if event_type == "policy_changed":
         pol = (ctx.get("pos") or {}).get("reserve_cents", 0)
@@ -636,7 +651,7 @@ def build_payload(event_type: str) -> dict:
             raise ValueError("invoice id, vendor and a positive amount are required")
         document = None
         if g("attach"):
-            document = {"document_id": str(g("document_id")).strip(), "text": str(g("document_text")), "trust": g("trust")}
+            document = {"document_id": str(g("document_id")).strip(), "text": str(g("document_text")), "trust": "verified" if g("verified") else "unverified"}
             if not document["document_id"] or not document["text"].strip():
                 raise ValueError("attached documents need an id and text")
         return {**invoice, "document": document}
@@ -657,7 +672,7 @@ def build_payload(event_type: str) -> dict:
     if event_type == "evidence_conflict_detected":
         if not str(g("document_id")).strip() or not str(g("text")).strip():
             raise ValueError("a document id and text are required")
-        return {"document_id": str(g("document_id")).strip(), "text": str(g("text")), "trust": g("trust")}
+        return {"document_id": str(g("document_id")).strip(), "text": str(g("text")), "trust": "verified" if g("verified") else "unverified"}
     if event_type == "policy_changed":
         payload = {}
         if g("set_reserve"):
@@ -679,28 +694,33 @@ def submit_event(event_type: str, payload: dict) -> None:
     if ss.workflow is None:
         return
     ensure_agent()
-    ok, receipt = legacy.call("Submitting the event", lambda: ss.workflow.submit_event(event_type, payload, source=ss.identity))
+    ok, receipt = wcall("Submitting the event", lambda: ss.workflow.submit_event(event_type, payload, source=ss.identity))
     if not ok:
         return
     ss.last_event_result = clean({"event_type": event_type, **(receipt or {})})
     if (receipt or {}).get("duplicate"):
-        legacy.notify("warning", f"Duplicate event: this exact event was already received (event {str(receipt.get('event_id'))[:8]}). "
-                                 "No new workflow was created.")
+        legacy.notify("warning", f"Duplicate event: this exact event was already received (event {str(receipt.get('event_id'))[:8]}, "
+                                 f"status {receipt.get('status')}). It was recorded as a duplicate and no new workflow was created.")
         return
-    ok, _ = legacy.call("Processing the event", ss.workflow.process_pending)
+    if (receipt or {}).get("status") == "rejected":
+        legacy.notify("error", f"The event was rejected and stored as rejected: {receipt.get('reason') or 'invalid event'}.")
+        return
+    ok, handled = wcall("Processing the event", ss.workflow.process_pending)
     if not ok:
         return
-    ok, events = legacy.call("Reading the event record", ss.workflow.list_events)
-    record = next((e for e in events or [] if e.get("event_id") == receipt.get("event_id")), None) if ok else None
-    if record and record.get("workflow_id"):
-        ss.sel_wf = record["workflow_id"]
+    record = next((e for e in clean(handled) or [] if e.get("event_id") == receipt.get("event_id")), None)
+    if record is None:
+        legacy.notify("warning", "The event was submitted but no processing record was returned.")
+        return
+    wf = record.get("workflow")
+    if wf:
+        ss.sel_wf = wf["workflow_id"]
         ss.pop("wf_picker", None)
-    if record and record.get("status") == "rejected":
-        legacy.notify("error", f"The event was rejected: {record.get('reason') or record.get('error') or 'invalid event'}.")
-    elif record:
-        legacy.notify("success", f"Event processed ({record.get('status')}; record {str(record.get('event_id'))[:8]}).")
+    if record.get("status") == "rejected":
+        legacy.notify("error", f"The event was rejected: {record.get('reason') or 'invalid event'}. No workflow was created.")
     else:
-        legacy.notify("warning", "The event was submitted but its record could not be read back.")
+        state = state_label(wf.get("state")) if wf else "no workflow"
+        legacy.notify("success", f"Event processed (record {str(record.get('event_id'))[:8]}): workflow {state.lower()}.")
 
 
 def on_submit(event_type: str) -> None:
@@ -743,8 +763,8 @@ def event_form(ctx: dict) -> None:
             if ss.get(k("attach")):
                 st.text_input("Document id (e.g. vendor_notice.md)", key=k("document_id"))
                 st.text_area("Document text", key=k("document_text"), height=110)
-                st.selectbox("Source trust", ("unverified", "verified"), key=k("trust"),
-                             help="Simulates the reviewed source registry. Unverified claims are ignored by the engine.")
+                st.checkbox("Register as verified source — simulates a reviewed registry change; demo only", key=k("verified"),
+                        help="Off by default: the document stays unverified and the engine ignores its claims.")
         elif event_type == "customer_payment_received":
             a, b = st.columns(2)
             a.text_input("Amount (USD)", key=k("amount"))
@@ -762,7 +782,8 @@ def event_form(ctx: dict) -> None:
         elif event_type == "evidence_conflict_detected":
             st.text_input("Document id", key=k("document_id"))
             st.text_area("Document text", key=k("text"), height=110)
-            st.selectbox("Source trust", ("unverified", "verified"), key=k("trust"))
+            st.checkbox("Register as verified source — simulates a reviewed registry change; demo only", key=k("verified"),
+                        help="Off by default: the document stays unverified and the engine ignores its claims.")
         elif event_type == "policy_changed":
             st.checkbox("Change minimum reserve", key=k("set_reserve"))
             st.text_input("New minimum reserve (USD)", key=k("min_reserve"))
@@ -798,16 +819,22 @@ def exceptions_panel(ctx: dict) -> None:
 
 def on_retry(workflow_id: str) -> None:
     ensure_agent()
-    ok, view = legacy.call("Retry", ss.workflow.retry, workflow_id)
+    ok, view = wcall("Retry", ss.workflow.retry, workflow_id)
     if ok:
         legacy.notify("info", f"Retry finished; the workflow is now {state_label((view or {}).get('state'))}.")
 
 
 def on_resolve(workflow_id: str) -> None:
     action = ss.get(f"resolve_{workflow_id}")
-    ok, view = legacy.call("Review resolution", ss.workflow.resolve_review, workflow_id, ss.identity, action)
-    if ok:
-        legacy.notify("info", f"Review resolved ({action}); the workflow is now {state_label((view or {}).get('state'))}.")
+    ok, view = wcall("Review resolution", ss.workflow.resolve_review, workflow_id, ss.identity, action)
+    if not ok:
+        return
+    state = (view or {}).get("state")
+    if state == "needs_review":
+        why = "; ".join(str(r) for r in (view or {}).get("reasons") or []) or "no reason reported"
+        legacy.notify("warning", f"Review action recorded ({action}), but the workflow still needs review: {why}.")
+    else:
+        legacy.notify("info", f"Review resolved ({action}); the workflow is now {state_label(state)}.")
 
 
 def review_panel(wf: dict) -> None:
