@@ -178,6 +178,7 @@ def settings() -> None:
     st.caption("Policy settings are read-only in this release. All payments are synthetic and sandbox-only.")
 
 def main() -> None:
+    st.set_page_config(page_title="CashPilot | Treasury Workspace", layout="wide")
     legacy.theme.inject()
     st.markdown(CSS, unsafe_allow_html=True)
     legacy._init()
