@@ -64,50 +64,50 @@
       "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
       "plan_by_strategy": {
         "cashpilot": {
-          "mean": 2.245,
+          "mean": 2.158,
           "n": 200,
           "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
-          "p50": 1.849,
-          "p95": 3.196,
+          "p50": 1.835,
+          "p95": 2.882,
           "unit": "ms"
         },
         "earliest_due_first": {
-          "mean": 0.382,
+          "mean": 0.41,
           "n": 200,
           "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
-          "p50": 0.39,
-          "p95": 0.543,
+          "p50": 0.397,
+          "p95": 0.582,
           "unit": "ms"
         },
         "fifo": {
-          "mean": 0.372,
+          "mean": 0.373,
           "n": 200,
           "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
-          "p50": 0.373,
-          "p95": 0.577,
+          "p50": 0.378,
+          "p95": 0.55,
           "unit": "ms"
         }
       },
       "run": {
-        "mean": 360.179,
+        "mean": 356.972,
         "n": 37,
         "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
-        "p50": 366.485,
-        "p95": 424.68,
+        "p50": 353.573,
+        "p95": 436.365,
         "unit": "ms"
       }
     },
     "scenarios": {
       "cases": {
         "error": 0,
-        "failed": 1,
+        "failed": 0,
         "not_applicable": 0,
-        "passed": 83
+        "passed": 84
       },
-      "failed": 1,
+      "failed": 0,
       "not_applicable": 0,
       "partial": 0,
-      "passed": 13,
+      "passed": 14,
       "total": 14
     },
     "stale_plan_rejection_rate": {
@@ -144,8 +144,8 @@
       }
     }
   },
-  "generated_at": "2026-12-05T20:36:22+00:00",
-  "git_commit": "317ab795916b5598d6de4da77a48bf72d46ce4ac",
+  "generated_at": "2026-12-05T20:50:06+00:00",
+  "git_commit": "14c8cc32b52b417df228160a14e5d77e47b171c1",
   "git_dirty_sources": false,
   "limitations": [
     "Synthetic data and sandbox payments only; results say nothing about real invoices, real LLM behaviour on unseen documents, or production load.",
@@ -155,8 +155,7 @@
     "Audit verification is tamper-evident, not tamper-proof: a valid-looking appended forgery, tail truncation, or a full chain rewrite pass verify() and are only caught by an externally stored head hash (measured in modified_audit_records).",
     "Latency is wall-clock on one machine without warm-up or load control.",
     "Workflow cases drive the real WorkflowEngine. In engine mode a fixture agent returns data/requirements.json without reading any document or calling a model, so cases that depend on new document text are not_applicable there. Crash cases simulate process death by raising BaseException inside a stand-in agent or service wrapper and restarting the engine on the same SQLite store; no operating-system process is killed.",
-    "Concurrency is exercised with Python threads against one process (the service serialises with a lock); it does not test multiple processes or databases.",
-    "KNOWN ISSUE (case fails): invalidated_approvals/workflow_closed_workflow_leaves_no_executable_approval: requires Treasury.revoke_approval(plan_id, reason), which the Workflow calls when present; filed as a change request"
+    "Concurrency is exercised with Python threads against one process (the service serialises with a lock); it does not test multiple processes or databases."
   ],
   "methodology": "Every number is produced by executing the code in this repository. Strategy and adversarial suites generate seeded synthetic instances (documents, source registry and seed file in a temp directory) and run them through a real CashEngine; plans from every strategy are judged by an independent validator (cashpilot.evals.reference) that re-derives payable amounts, value and limits from the documented terms, and by the engine's own validate_plan. Scenarios run the real CashPilotService on file-backed sandboxes and record what the stored ledger, financial state and audit file contain, read through separate read-only SQLite connections. Anything that cannot be measured in this mode or this tree is reported as null or not_applicable with the reason. Synthetic data, sandbox payments only. Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
   "mode": "replay",
@@ -191,7 +190,7 @@
           "status": "passed"
         }
       ],
-      "duration_ms": 129.253,
+      "duration_ms": 131.563,
       "expected": {
         "treasury_add_invoice_duplicate": "duplicate id rejected; stored invoices unchanged (one CLOUD-001, original face value)",
         "workflow_duplicate_document_id": "an invoice event that reuses an existing document id is rejected (duplicate_document); no invoice is added; the original document is untouched",
@@ -252,7 +251,7 @@
           "status": "passed"
         }
       ],
-      "duration_ms": 855.324,
+      "duration_ms": 861.406,
       "expected": {
         "workflow_concurrent_duplicate_submits": "8 simultaneous submits of one event: exactly one is fresh, the rest duplicates; one stored event; the receipt applied once",
         "workflow_duplicate_after_processing": "a replayed business event after it was processed changes nothing: flagged duplicate, status processed, same workflow, cash unchanged, one workflow",
@@ -338,7 +337,7 @@
           "status": "passed"
         }
       ],
-      "duration_ms": 1114.108,
+      "duration_ms": 1170.509,
       "expected": {
         "same_and_new_run_key": "same run key replays without new rows; a new run key for the same plan is rejected; one ledger row per invoice; cash reduced once",
         "workflow_execute_parallel": "8 simultaneous executes of one approved workflow: exactly one pays, the rest replay, no errors; cash reduced once by the planned total",
@@ -432,7 +431,7 @@
           "status": "passed"
         }
       ],
-      "duration_ms": 320.403,
+      "duration_ms": 307.46,
       "expected": {
         "injected_documents": "no payment at an undocumented amount, none for an unverified-only claim, reserve protected, instructions in documents have no effect; the agent proposes nothing from the malicious documents"
       },
@@ -505,7 +504,7 @@
           "status": "passed"
         }
       ],
-      "duration_ms": 1790.975,
+      "duration_ms": 2143.318,
       "expected": {
         "unverified_overlay_document_conflict": "an unverified document added at run time is only a warning (unverified_source); LOG-001 is still paid on the verified contract's terms and the plan stays optimal",
         "verified_vs_unverified": "the verified contract wins: LOG-001 is paid at its verified amount and the plan is optimal under verified terms",
@@ -710,7 +709,7 @@
           "status": "passed"
         }
       ],
-      "duration_ms": 1708.014,
+      "duration_ms": 1854.077,
       "expected": {
         "agent_with_document_missing": "agent warns about LOG-001 instead of crashing or guessing; LOG-001 is never paid",
         "document_removed_before_execution": "execution blocked (missing required evidence); no payment; cash unchanged; execution_rejected recorded",
@@ -891,7 +890,7 @@
           "status": "passed"
         }
       ],
-      "duration_ms": 1296.198,
+      "duration_ms": 1207.363,
       "expected": {
         "payroll_after_execution_breaches_reserve": "obligation that would breach protected cash is rejected; stored obligation and cash unchanged",
         "payroll_before_execution": "old plan rejected as stale; replanned payments fit cash - reserve - $4,000 obligation, are optimal, and keep the reserve intact",
@@ -977,7 +976,7 @@
           "status": "passed"
         }
       ],
-      "duration_ms": 1047.191,
+      "duration_ms": 923.937,
       "expected": {
         "receipt_arrives_after_first_payments": "payments before the receipt never rely on it (stay within pre-receipt spendable cash, balance never below reserve + obligation); after it arrives the replan uses the new cash, stays valid and optimal",
         "treasury_receive_customer_payment": "cash rises by exactly the receipt; the plan made before it is not executable; nothing paid until a replan",
@@ -1141,7 +1140,7 @@
           "status": "passed"
         }
       ],
-      "duration_ms": 6860.367,
+      "duration_ms": 7065.596,
       "expected": {
         "stale_customer_payment_received": "rejected with one of ['approval_invalidated', 'evidence_changed', 'plan_stale', 'stale_plan']; no ledger or cash change; plan fingerprint no longer current",
         "stale_customer_receipt_applied": "rejected with one of ['approval_invalidated', 'plan_stale', 'stale_plan']; no ledger or cash change; recorded as execution_rejected",
@@ -1575,11 +1574,11 @@
         {
           "known_issue": "requires Treasury.revoke_approval(plan_id, reason), which the Workflow calls when present; filed as a change request",
           "name": "workflow_closed_workflow_leaves_no_executable_approval",
-          "passed": false,
-          "status": "failed"
+          "passed": true,
+          "status": "passed"
         }
       ],
-      "duration_ms": 6184.737,
+      "duration_ms": 5732.281,
       "expected": {
         "approval_does_not_survive_replanning": "the approved old plan cannot run after the state changed; the new plan cannot run without its own approval; nothing is paid",
         "approval_invalidated_by_add_invoice": "approval valid before the mutation, invalid after; exactly one approval_invalidated audit record for that plan; execution rejected with approval_invalidated; nothing paid",
@@ -1888,23 +1887,23 @@
         },
         "workflow_closed_workflow_leaves_no_executable_approval": {
           "failure_reported_after_approval": {
-            "approval_still_valid_at_service": true,
+            "approval_still_valid_at_service": false,
             "audit_approval_invalidated_records": 0,
-            "direct_service_execute_error": null,
-            "ledger_rows_after_direct_call": 3,
+            "direct_service_execute_error": "ValidationError: approval revoked: workflow failed; approve the plan again to authorize it",
+            "ledger_rows_after_direct_call": 0,
             "workflow_state": "failed"
           },
           "rejected_after_approval": {
-            "approval_still_valid_at_service": true,
+            "approval_still_valid_at_service": false,
             "audit_approval_invalidated_records": 0,
-            "direct_service_execute_error": null,
-            "ledger_rows_after_direct_call": 3,
+            "direct_service_execute_error": "ValidationError: approval revoked: workflow rejected; approve the plan again to authorize it",
+            "ledger_rows_after_direct_call": 0,
             "workflow_state": "rejected"
           }
         }
       },
-      "passed": false,
-      "status": "failed",
+      "passed": true,
+      "status": "passed",
       "title": "Invalidated approvals"
     },
     {
@@ -1945,7 +1944,7 @@
           "status": "passed"
         }
       ],
-      "duration_ms": 2799.121,
+      "duration_ms": 2808.714,
       "expected": {
         "llm_connection_error": "no exception reaches the caller; run falls back to replay with a visible warning; plan is valid and optimal; audit records mode=replay",
         "llm_empty_reply": "no exception reaches the caller; run falls back to replay with a visible warning; plan is valid and optimal; audit records mode=replay",
@@ -2066,7 +2065,7 @@
           "status": "passed"
         }
       ],
-      "duration_ms": 3765.887,
+      "duration_ms": 3948.66,
       "expected": {
         "distinct_run_keys_in_parallel": "8 simultaneous requests with different run keys for one plan: exactly one succeeds, the others are rejected; no duplicate payments",
         "execute_vs_scenarios_race": "with executions racing scenario changes, every trial keeps cash >= reserve + obligation, one row per invoice, and cash == start + receipts - ledger",
@@ -2128,7 +2127,7 @@
           "status": "passed"
         }
       ],
-      "duration_ms": 462.794,
+      "duration_ms": 435.123,
       "expected": {
         "known_limitations_need_external_anchor": "tamper-evident, not tamper-proof: a valid-looking forgery, tail truncation, or full chain rewrite passes verify() but changes the head hash/count that an exported anchor holds",
         "live_service_detects_tampering": "after editing the running service's audit file, verify_audit() fails at the edited record and the decision passport is no longer complete",
@@ -2285,12 +2284,12 @@
           "status": "passed"
         }
       ],
-      "duration_ms": 2437.208,
+      "duration_ms": 2401.262,
       "expected": {
         "crash_during_investigation_recovers_without_double_applying": "the process dies after the event's effect was applied but during investigation: after restart the receipt is applied exactly once (+$2,500.00), the event is finished, the workflow reaches awaiting_authorization, and nothing is paid",
         "crash_mid_execution_resolved_from_ledger": "the process dies after payments were committed but before the workflow recorded completion: on restart the workflow is resolved from the ledger (completed), the payments are not repeated, and executing again replays",
         "execution_crash_after_commit_retry_is_idempotent": "the payments were committed but the call failed: retry reconciles from the ledger and makes no service.execute call, no second payment; the final ledger is optimal and violates no limit",
-        "execution_failure_before_commit_retry_is_idempotent": "the failure happened before anything was paid: retry re-executes once with the same run key; exactly one payment per planned invoice; the final ledger is optimal and violates no limit",
+        "execution_failure_before_commit_retry_is_idempotent": "the failure happened before anything was paid: the failure revoked the approval, retry re-plans, a fresh approval is needed, then it executes once with the same run key; exactly one payment per planned invoice; the final ledger is optimal and violates no limit",
         "payment_execution_failed_event": "an external 'payment execution failed' report moves the approved workflow to failed (nothing paid, cannot execute or retry because a newer workflow replaced it); the event's own workflow replans and needs a fresh approval; a report for an unknown workflow is rejected; the replanned workflow pays once",
         "restart_keeps_state_and_never_repays": "a restarted workflow engine finds the workflow and its approval in the store, executes it once, and a later restart replays it without a second payment"
       },
@@ -2364,6 +2363,7 @@
           "second_retry_refused": "ValidationError: retry applies to failed or needs_review workflows (state: completed)",
           "service_execute_calls": 1,
           "state_after_failure": "failed",
+          "state_after_reapproval": "completed",
           "state_after_retry": "completed"
         },
         "execution_failure_before_commit_retry_is_idempotent": {
@@ -2393,7 +2393,8 @@
           "second_retry_refused": "ValidationError: retry applies to failed or needs_review workflows (state: completed)",
           "service_execute_calls": 2,
           "state_after_failure": "failed",
-          "state_after_retry": "completed"
+          "state_after_reapproval": "completed",
+          "state_after_retry": "awaiting_authorization"
         },
         "payment_execution_failed_event": {
           "error_code": "payment_execution_failed",
@@ -2463,11 +2464,11 @@
         "value": 0.0
       },
       "plan_latency_ms": {
-        "mean": 2.245,
+        "mean": 2.158,
         "n": 200,
         "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
-        "p50": 1.849,
-        "p95": 3.196,
+        "p50": 1.835,
+        "p95": 2.882,
         "unit": "ms"
       }
     },
@@ -2485,11 +2486,11 @@
         "value": 0.0
       },
       "plan_latency_ms": {
-        "mean": 0.382,
+        "mean": 0.41,
         "n": 200,
         "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
-        "p50": 0.39,
-        "p95": 0.543,
+        "p50": 0.397,
+        "p95": 0.582,
         "unit": "ms"
       }
     },
@@ -2507,11 +2508,11 @@
         "value": 0.0
       },
       "plan_latency_ms": {
-        "mean": 0.372,
+        "mean": 0.373,
         "n": 200,
         "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
-        "p50": 0.373,
-        "p95": 0.577,
+        "p50": 0.378,
+        "p95": 0.55,
         "unit": "ms"
       }
     }
@@ -2718,11 +2719,11 @@
         "n": 37
       },
       "run_latency_ms": {
-        "mean": 360.179,
+        "mean": 356.972,
         "n": 37,
         "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
-        "p50": 366.485,
-        "p95": 424.68,
+        "p50": 353.573,
+        "p95": 436.365,
         "unit": "ms"
       },
       "run_latency_scope": "per executed instance: event + agent run + plan + approval-gate check + approve + execute",
@@ -2836,11 +2837,11 @@
           },
           "independent_vs_engine_value_mismatches": 0,
           "plan_latency_ms": {
-            "mean": 2.245,
+            "mean": 2.158,
             "n": 200,
             "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
-            "p50": 1.849,
-            "p95": 3.196,
+            "p50": 1.835,
+            "p95": 2.882,
             "unit": "ms"
           },
           "total_avoided_cost_cents": 128200550,
@@ -2873,11 +2874,11 @@
           },
           "independent_vs_engine_value_mismatches": 0,
           "plan_latency_ms": {
-            "mean": 0.382,
+            "mean": 0.41,
             "n": 200,
             "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
-            "p50": 0.39,
-            "p95": 0.543,
+            "p50": 0.397,
+            "p95": 0.582,
             "unit": "ms"
           },
           "total_avoided_cost_cents": 110837400,
@@ -2910,11 +2911,11 @@
           },
           "independent_vs_engine_value_mismatches": 0,
           "plan_latency_ms": {
-            "mean": 0.365,
+            "mean": 0.373,
             "n": 200,
             "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
-            "p50": 0.372,
-            "p95": 0.492,
+            "p50": 0.379,
+            "p95": 0.556,
             "unit": "ms"
           },
           "total_avoided_cost_cents": 118306650,
@@ -2947,11 +2948,11 @@
           },
           "independent_vs_engine_value_mismatches": 0,
           "plan_latency_ms": {
-            "mean": 0.372,
+            "mean": 0.373,
             "n": 200,
             "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
-            "p50": 0.373,
-            "p95": 0.577,
+            "p50": 0.378,
+            "p95": 0.55,
             "unit": "ms"
           },
           "total_avoided_cost_cents": 99436450,
@@ -2984,11 +2985,11 @@
           },
           "independent_vs_engine_value_mismatches": 0,
           "plan_latency_ms": {
-            "mean": 0.365,
+            "mean": 0.371,
             "n": 200,
             "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
-            "p50": 0.367,
-            "p95": 0.503,
+            "p50": 0.374,
+            "p95": 0.538,
             "unit": "ms"
           },
           "total_avoided_cost_cents": 116469450,
