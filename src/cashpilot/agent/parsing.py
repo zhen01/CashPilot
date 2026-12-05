@@ -101,3 +101,104 @@ def parse_requirement(invoice_id: str, document_id: str, text: str) -> Parsed:
     except ValueError:
         return Parsed(None, (f"{document_id} has an invalid number or date for {invoice_id}",))
     return Parsed(requirement, tuple(warnings))
+
+
+VERIFIED = "verified"
+
+
+def is_verified(trust: dict[str, str], document_id: str) -> bool:
+    """Missing or unknown trust is unverified (fail closed)."""
+    return trust.get(document_id) == VERIFIED
+
+
+def trust_map(documents: object) -> dict[str, str]:
+    """document_id -> 'verified' | 'unverified' from a list_documents result."""
+    result: dict[str, str] = {}
+    for item in documents if isinstance(documents, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("document_id"), str):
+            result[item["document_id"]] = VERIFIED if item.get("trust") == VERIFIED else "unverified"
+    return result
+
+
+def _terms(req: Requirement) -> tuple:
+    return (req.due_date, req.late_fee_cents, req.operational_loss_cents, req.discount_percent, req.discount_deadline)
+
+
+def _describe(req: Requirement) -> str:
+    parts = [f"due {req.due_date}", f"late fee ${req.late_fee_cents / 100:,.0f}",
+             f"operational loss ${req.operational_loss_cents / 100:,.0f}"]
+    if req.discount_percent:
+        parts.append(f"{req.discount_percent}% discount by {req.discount_deadline}")
+    return ", ".join(parts)
+
+
+def quarantine_message(invoice_id: str, document_id: str, text: str, verified_doc: str,
+                       verified: Requirement) -> str:
+    claim = parse_requirement(invoice_id, document_id, text).requirement
+    why = f"unverified source ignored because verified {verified_doc} covers {invoice_id}"
+    if claim is None:
+        return f"Quarantined unverified claim in {document_id} about {invoice_id}: {why} (claim not parseable)"
+    verdict = "matches the verified terms" if _terms(claim) == _terms(verified) else \
+        f"DIFFERS from verified terms ({_describe(verified)})"
+    return (f"Quarantined unverified claim in {document_id} about {invoice_id}: {why}; "
+            f"claimed {_describe(claim)}, which {verdict}")
+
+
+@dataclass(frozen=True)
+class Resolution:
+    requirement: Requirement | None
+    warnings: tuple[str, ...] = ()
+
+
+def resolve_invoice(invoice_id: str, texts: dict[str, str], trust: dict[str, str]) -> Resolution:
+    """Choose the single source for an invoice, preferring verified documents.
+
+    Verified sources win outright; unverified claims about the same invoice are
+    quarantined (never copied). Conflicts between verified sources fail closed.
+    An invoice with only an unverified source still yields a requirement, because
+    the engine neutralizes unverified, uncorroborated requirements.
+    """
+    candidates = sorted(d for d, t in texts.items() if find_invoice_line(invoice_id, t))
+    verified = [d for d in candidates if is_verified(trust, d)]
+    unverified = [d for d in candidates if not is_verified(trust, d)]
+    if not candidates:
+        return Resolution(None, (f"No document found for outstanding invoice {invoice_id}; no requirement proposed",))
+    warnings: list[str] = []
+    if verified:
+        parsed = [parse_requirement(invoice_id, d, texts[d]) for d in verified]
+        for p in parsed:
+            warnings.extend(p.warnings)
+        if any(p.requirement is None for p in parsed):
+            return Resolution(None, tuple(warnings))
+        reqs = [p.requirement for p in parsed]
+        if len({_terms(r) for r in reqs}) > 1:
+            warnings.append(f"{invoice_id}: verified documents ({', '.join(verified)}) disagree; refusing to guess")
+            return Resolution(None, tuple(warnings))
+        chosen = reqs[0]
+        for d in unverified:
+            warnings.append(quarantine_message(invoice_id, d, texts[d], chosen.document_id, chosen))
+        return Resolution(chosen, tuple(warnings))
+    if len(unverified) > 1:
+        return Resolution(None, (f"{invoice_id} appears in several unverified documents "
+                                 f"({', '.join(unverified)}); refusing to guess",))
+    parsed = parse_requirement(invoice_id, unverified[0], texts[unverified[0]])
+    warnings.extend(parsed.warnings)
+    if parsed.requirement is not None:
+        warnings.append(f"{invoice_id}: only unverified source {unverified[0]} found; proposing from it, "
+                        "and the engine will neutralize it unless a verified document corroborates it")
+    return Resolution(parsed.requirement, tuple(warnings))
+
+
+def unverified_term_claims(invoice_ids: list[str], texts: dict[str, str], trust: dict[str, str],
+                           skip: set[tuple[str, str]]) -> list[str]:
+    """Warnings for term sentences about an invoice in unverified documents that no requirement used."""
+    out = []
+    for document_id, text in sorted(texts.items()):
+        if is_verified(trust, document_id):
+            continue
+        for sentence in SENTENCE_RE.finditer(text):
+            for invoice_id in invoice_ids:
+                if invoice_id in sentence.group(0) and _is_term(sentence.group(0)) and (document_id, invoice_id) not in skip:
+                    out.append(f"Quarantined unverified claim in {document_id} about {invoice_id}: "
+                               f"unverified source ignored ({sentence.group(0).strip()[:120]!r})")
+    return out
