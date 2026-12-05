@@ -59,7 +59,12 @@ Owns `app/`. Depends on `Service` and `Agent`; starts on stubs.
 - [x] Session-state flow that blocks Execute until a plan exists and has been approved; shows errors as messages.
 - [x] `AppTest` coverage of the full demo path.
 - [x] Verified through the Coder preview URL (port 8501): `PYTHONPATH=src ~/CashPilot/.venv/bin/streamlit run app/streamlit_app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true --server.enableCORS false --server.enableXsrfProtection false`; URL is `$VSCODE_PROXY_URI` with `{{port}}`=8501. Lead: share/make the port public in the Coder UI for judges.
-- [ ] Stretch: before/after cash chart; "why not paid" explanations.
+- [x] Phase 3: merged `integration/mvp`; wiring now selects the real `CashPilotService()` (per-session in-memory DB, so sessions are isolated) and `build_agent()`; `CASHPILOT_FORCE_STUBS=1` still forces stubs.
+- [x] Phase 3: `explain_plan` plus `payroll_run`/`customer_receipt`/`baseline` and `trust` in the stub service; stub agent warns about unverified documents.
+- [x] Phase 3 UI: mode banner (LIVE LLM / OFFLINE REPLAY / STUB (canned), reflects the actual run incl. LLM fallback), visible trace warnings, per-document trust, per-requirement trust badge (`unverified, ignored` for quarantined claims), per-payment breakdown (face - discount = amount, deadline, document, verbatim excerpt), "how the total adds up" from `explain_plan`, before/after cash chart, plain-language deferred reasons.
+- [x] Phase 3 tests: `tests/test_app.py` runs the demo order (payroll_run, agent, plan, approve, execute, customer_receipt, replan, execute) against the real backend and the stubs, plus mode-label, fallback-warning and trust-badge tests.
+- Honest limits: AppTest is an in-process harness, not a browser. Layout, chart rendering and the badges have not been looked at in a real browser by this stream. Trust levels rely on the Engine's `trust` field in `list_documents`/PlanView; until it lands every document shows as `unverified, ignored` (fail closed, as specified).
+- [x] Stretch: before/after cash chart; "why not paid" explanations.
 - Notes: `app/wiring.py` is the only swap point (`CASHPILOT_FORCE_STUBS=1` forces stubs; tests do). It calls `CashPilotService()` with no arguments and `build_agent()`. The stub agent reports `mode="stub"`; UI badge supports `llm`/`replay`/`stub`. The UI passes the agent a read-only view and filters requirements to still-outstanding invoices before `plan()` (engine needs exactly one per outstanding invoice).
 
 ## 3. Demo script (target 3-4 minutes)

@@ -82,3 +82,84 @@ def plan_is_current(plan: dict, position: dict) -> bool:
 def run_key_for(plan_id: str) -> str:
     """Stable per plan, so a double click replays instead of paying twice."""
     return f"ui-{plan_id}"
+
+
+# --- mode, trust and explanation helpers --------------------------------------
+MODE_BANNERS = {
+    "llm": ("success", "🟢 LIVE LLM", "A language model is reading the documents through read-only tools. "
+            "It only proposes requirements; the deterministic engine decides every amount."),
+    "replay": ("info", "🔵 OFFLINE REPLAY", "Deterministic parsing, not an LLM: no API key is set or the LLM is unavailable. "
+               "It still calls the read-only tools and emits a real trace."),
+    "stub": ("warning", "🟠 STUB (canned)", "The real agent is not wired in. A canned trace is replayed for demo purposes."),
+}
+
+
+def trust_map(documents: list[dict]) -> dict[str, str]:
+    """document_id -> trust; a missing or unknown level fails closed to 'unverified'."""
+    return {d["document_id"]: ("verified" if d.get("trust") == "verified" else "unverified") for d in documents}
+
+
+def requirement_trust(requirement: Any, trust: dict[str, str]) -> str:
+    """One of: verified, corroborated, unverified (an unverified claim is quarantined and ignored)."""
+    if trust.get(requirement.document_id, "unverified") == "verified":
+        return "verified"
+    by = getattr(requirement, "corroborated_by", None)
+    if by and trust.get(by) == "verified":
+        return "corroborated"
+    return "unverified"
+
+
+TRUST_BADGES = {
+    "verified": ":green-badge[verified]",
+    "corroborated": ":blue-badge[corroborated]",
+    "unverified": ":red-badge[unverified, ignored]",
+}
+
+
+def trust_badge(level: str | None) -> str:
+    return TRUST_BADGES.get(level or "unverified", TRUST_BADGES["unverified"])
+
+
+def deferred_label(reason: str) -> str:
+    low = reason.lower()
+    if low.startswith("unverified source"):
+        return "Unverified source, ignored"
+    if low.startswith("over capacity"):
+        return "Not enough spendable cash"
+    if low.startswith("over single-payment"):
+        return "Above the single-payment limit"
+    if low.startswith("no avoidable cost"):
+        return "Nothing to gain by paying now"
+    return "Deferred"
+
+
+def cash_chart_rows(plan: dict) -> list[dict]:
+    """Before/after cash picture in dollars; numbered labels keep the bars in story order."""
+    d = lambda c: c / 100  # noqa: E731
+    return [
+        {"Item": "1. Cash now", "USD": d(plan["cash_cents"])},
+        {"Item": "2. Reserve (protected)", "USD": d(plan["reserve_cents"])},
+        {"Item": "3. Obligations (protected)", "USD": d(plan["upcoming_obligation_cents"])},
+        {"Item": "4. Plan payments", "USD": d(plan["total_cents"])},
+        {"Item": "5. Cash after plan", "USD": d(plan["cash_after_cents"])},
+    ]
+
+
+def payment_breakdown(p: dict, discount: dict | None) -> str:
+    """face -> discount -> amount in plain language."""
+    if p["discount_cents"] > 0:
+        pct = f"{discount['percent']}% " if discount and discount.get("percent") is not None else ""
+        by = f" if paid by {discount['deadline']}" if discount and discount.get("deadline") else ""
+        return (f"{dollars(p['face_cents'])} face − {dollars(p['discount_cents'])} {pct}early-payment discount{by} "
+                f"= **{dollars(p['amount_cents'])}**")
+    return f"{dollars(p['face_cents'])} face, no discount = **{dollars(p['amount_cents'])}**"
+
+
+def payment_reason(p: dict) -> str:
+    parts = []
+    if p["discount_cents"] > 0:
+        parts.append(f"saves {dollars(p['discount_cents'])} through a documented discount")
+    other = p["avoided_cost_cents"] - p["discount_cents"]
+    if other > 0:
+        parts.append(f"avoids {dollars(other)} in documented late fees or operational loss")
+    return "Paid now because it " + " and ".join(parts) + "." if parts else "Paid now."

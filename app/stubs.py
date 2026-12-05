@@ -29,20 +29,39 @@ from cashpilot.engine import (
 
 FIXTURE_TRACE = Path(__file__).resolve().parent / "fixtures" / "trace.json"
 
-SCENARIOS = [
-    {"name": "baseline", "title": "Baseline", "description": "No upcoming obligations."},
-    {
-        "name": "payroll_1500",
-        "title": "Payroll run $1,500",
-        "description": "A $1,500 obligation lands before the next plan. Applicable at any point in the demo.",
-    },
-    {
-        "name": "tax_2000",
-        "title": "Tax bill $2,000",
-        "description": "A $2,000 obligation reduces spendable cash and changes the optimal plan on a fresh database.",
-    },
-]
-_SCENARIO_OBLIGATION_CENTS = {"baseline": 0, "payroll_1500": 150_000, "tax_2000": 200_000}
+# name -> (title, description, upcoming obligation, sandbox cash added once); mirrors cashpilot.service.
+_SCENARIO_DEFS = {
+    "baseline": ("Baseline", "No upcoming obligation beyond the protected reserve.", 0, 0),
+    "payroll_run": (
+        "Payroll run due",
+        "A $4,000 payroll run is committed before month end, shrinking spendable cash.",
+        400_000,
+        0,
+    ),
+    "customer_receipt": (
+        "Customer receipt",
+        "A $6,000 customer payment arrives (applied once), growing spendable cash.",
+        0,
+        600_000,
+    ),
+}
+_BASELINE_DOCUMENTS = {
+    "cloud_contract.md", "logistics_contract.md", "software_contract.md",
+    "marketing_contract.md", "equipment_contract.md",
+}
+
+
+def _trust_of(document_id: str) -> str:
+    """Trust from data/sources.json when present (fail closed); else the five reviewed demo documents."""
+    registry = DATA_DIR / "sources.json"
+    if registry.is_file():
+        entry = json.loads(registry.read_text()).get(document_id) or {}
+        return "verified" if entry.get("trust") == "verified" else "unverified"
+    return "verified" if document_id in _BASELINE_DOCUMENTS else "unverified"
+
+
+def _usd(cents: int) -> str:
+    return f"${cents / 100:,.2f}"
 
 
 class StubService:
@@ -138,7 +157,10 @@ class StubService:
     # --- documents -------------------------------------------------------
     def list_documents(self) -> list[dict]:
         docs = sorted(DATA_DIR.joinpath("documents").glob("*.md"))
-        return [{"document_id": p.name, "title": p.read_text().splitlines()[0].lstrip("# ").strip()} for p in docs]
+        return [
+            {"document_id": p.name, "title": p.read_text().splitlines()[0].lstrip("# ").strip(), "trust": _trust_of(p.name)}
+            for p in docs
+        ]
 
     def read_document(self, document_id: str) -> dict:
         if not isinstance(document_id, str) or Path(document_id).name != document_id:
@@ -160,14 +182,17 @@ class StubService:
 
     # --- scenarios -------------------------------------------------------
     def list_scenarios(self) -> list[dict]:
-        return [dict(s) for s in SCENARIOS]
+        return [{"name": n, "title": t, "description": d} for n, (t, d, _, _) in _SCENARIO_DEFS.items()]
 
     def apply_scenario(self, name: str) -> dict:
-        if name not in _SCENARIO_OBLIGATION_CENTS:
-            raise ValidationError(f"unknown scenario: {name}")
+        if name not in _SCENARIO_DEFS:
+            raise ValidationError(f"unknown scenario: {name!r}")
+        _, _, obligation, inflow = _SCENARIO_DEFS[name]
         engine = self._engine()
         try:
-            engine.set_upcoming_obligation(_SCENARIO_OBLIGATION_CENTS[name])
+            if inflow and any(r["name"] == name and r["cash_delta_cents"] for r in engine.scenario_audit()):
+                inflow = 0
+            engine.apply_scenario(name, obligation, inflow)
         finally:
             engine.close()
         return self.get_cash_position()
@@ -198,6 +223,7 @@ class StubService:
                 "avoided_cost_cents": candidates[invoice_id][2],
                 "document_id": req.document_id,
                 "evidence": req.evidence,
+                "trust": _trust_of(req.document_id),
             })
         capacity = max(0, state["cash_cents"] - state["reserve_cents"] - state["upcoming_obligation_cents"])
         deferred = []
@@ -230,6 +256,49 @@ class StubService:
         }
         self._plans[view["plan_id"]] = (plan, requirements, view)
         return view
+
+    def explain_plan(self, plan_id: str) -> dict:
+        record = self._plans.get(plan_id) if isinstance(plan_id, str) else None
+        if record is None:
+            raise ValidationError("unknown plan_id; create a new plan")
+        plan, requirements, _ = record
+        engine = self._engine()
+        try:
+            face = {i["id"]: i["face_cents"] for i in engine.outstanding()}
+        finally:
+            engine.close()
+        if any(invoice_id not in face for invoice_id, _ in plan.payments):
+            raise ValidationError("plan is stale: invoices were paid since it was created")
+        by_req = {r.invoice_id: r for r in requirements}
+        face_total = sum(face[i] for i, _ in plan.payments)
+        discounts = [
+            {
+                "invoice_id": i, "discount_cents": face[i] - amount, "percent": by_req[i].discount_percent,
+                "deadline": by_req[i].discount_deadline, "document_id": by_req[i].document_id,
+                "evidence": by_req[i].evidence, "trust": _trust_of(by_req[i].document_id),
+            }
+            for i, amount in plan.payments if face[i] != amount
+        ]
+        paid = ", ".join(i for i, _ in plan.payments) or "no invoices"
+        parts = [f"The selected invoices ({paid}) have a combined face value of {_usd(face_total)}."]
+        for d in discounts:
+            parts.append(f"{d['invoice_id']} is paid on {plan.as_of}, on or before its {d['deadline']} discount deadline, "
+                         f"so the documented {d['percent']}% discount ({_usd(d['discount_cents'])}) applies.")
+        parts.append(f"The sandbox payment total is therefore {_usd(plan.total_cents)}.")
+        return {
+            "plan_id": plan_id,
+            "face_total_cents": face_total,
+            "discount_total_cents": face_total - plan.total_cents,
+            "total_cents": plan.total_cents,
+            "discounts": discounts,
+            "summary": " ".join(parts),
+            "provenance": {
+                "business_findings": "Due dates, fees, losses and discounts are proposed by the agent (stub replay of a "
+                                     "canned trace) and accepted only when quoted verbatim from a source document.",
+                "decisions": "Which invoices are paid, the payment amounts, and the totals are computed by the deterministic "
+                             "MILP engine and independently validated; no LLM output sets an amount.",
+            },
+        }
 
     def execute(self, plan_id: str, run_key: str) -> dict:
         if plan_id not in self._plans:
@@ -267,13 +336,21 @@ class StubAgent:
 
     def run(self, tools, on_event=None) -> AgentResult:
         outstanding = {i["id"] for i in tools.list_outstanding_invoices()}
-        events = []
-        for raw in json.loads(FIXTURE_TRACE.read_text()):
-            event = TraceEvent(raw["step"], raw["kind"], raw["content"], raw.get("tool"), raw.get("arguments") or {})
+        unverified = [d["document_id"] for d in tools.list_documents() if d.get("trust", "verified") != "verified"]
+        events: list[TraceEvent] = []
+
+        def emit(kind: str, content: str, tool=None, arguments=None) -> None:
+            event = TraceEvent(len(events) + 1, kind, content, tool, arguments or {})
             events.append(event)
             if on_event:
                 on_event(event)
             if self.delay_seconds:
                 time.sleep(self.delay_seconds)
+
+        for raw in json.loads(FIXTURE_TRACE.read_text()):
+            if raw["kind"] == "final":
+                for document_id in unverified:
+                    emit("warning", f"{document_id} is unverified; its claims are quarantined and ignored.")
+            emit(raw["kind"], raw["content"], raw.get("tool"), raw.get("arguments"))
         requirements = tuple(r for r in load_requirements() if r.invoice_id in outstanding)
         return AgentResult(requirements=requirements, trace=tuple(events), mode="stub")  # type: ignore[arg-type]
