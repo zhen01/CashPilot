@@ -35,7 +35,6 @@ from helpers import (  # noqa: E402
     trust_map,
 )
 
-st.set_page_config(page_title="CashPilot", page_icon=None, layout="wide")
 
 KIND_LABELS = {
     "thought": "thought",
@@ -485,6 +484,7 @@ def render_sidebar() -> None:
 
 
 def main() -> None:
+    st.set_page_config(page_title="CashPilot", page_icon=None, layout="wide")
     theme.inject()
     _init()
     theme.wordmark()
