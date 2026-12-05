@@ -15,13 +15,19 @@ import streamlit as st  # noqa: E402
 import wiring  # noqa: E402
 from cashpilot.engine import ValidationError  # noqa: E402
 from helpers import (  # noqa: E402
+    MODE_BANNERS,
     ReadOnlyView,
-    deferred_rows,
+    cash_chart_rows,
+    deferred_label,
     dollars,
     ledger_rows,
-    payment_rows,
+    payment_breakdown,
+    payment_reason,
     plan_is_current,
+    requirement_trust,
     run_key_for,
+    trust_badge,
+    trust_map,
 )
 
 st.set_page_config(page_title="CashPilot", page_icon="💸", layout="wide")
@@ -49,6 +55,7 @@ def _init() -> None:
 
 def _clear_flow(keep_agent: bool = False) -> None:
     ss.plan = None
+    ss.explanation = None
     ss.approved_plan_id = None
     ss.last_run = None
     if not keep_agent:
@@ -86,6 +93,10 @@ def on_plan() -> None:
     ok, view = call("Planning", ss.service.plan, reqs)
     if ok:
         ss.plan, ss.approved_plan_id = view, None
+        ss.explanation = None
+        explain = getattr(ss.service, "explain_plan", None)
+        if explain is not None:
+            _, ss.explanation = call("Explaining the plan", explain, view["plan_id"])
 
 
 def on_approve() -> None:
@@ -102,7 +113,7 @@ def on_execute() -> None:
     ok, result = call("Execution", ss.service.execute, plan["plan_id"], run_key_for(plan["plan_id"]))
     if ok:
         ss.last_run = result
-        ss.plan, ss.approved_plan_id = None, None
+        ss.plan, ss.approved_plan_id, ss.explanation = None, None, None
         suffix = " (replayed, no duplicate payments)" if result.get("replayed") else ""
         notify("success", f"Executed {len(result['payments'])} sandbox payment(s){suffix}. "
                           f"Cash is now {dollars(result['cash_after_cents'])}.")
@@ -135,6 +146,27 @@ def event_line(event: dict) -> str:
 def mode_badge(mode: str | None) -> None:
     if mode:
         st.markdown(f":{MODE_COLORS.get(mode, 'gray')}-badge[Agent mode: {mode}]")
+
+
+def expected_mode() -> str:
+    if ss.agent_backend == "stub":
+        return "stub"
+    return getattr(ss.agent, "mode", None) or "replay"
+
+
+def trace_warnings() -> list[str]:
+    seen = [e["content"] for e in ss.trace if e["kind"] == "warning"]
+    return seen + [w for w in ss.agent_warnings if w not in seen]
+
+
+def render_mode_banner() -> None:
+    """Prominent agent-mode label; after a run it reflects what actually ran (the LLM can fall back)."""
+    mode = ss.agent_mode or expected_mode()
+    level, title, text = MODE_BANNERS.get(mode, ("info", mode.upper(), ""))
+    suffix = "" if ss.agent_mode else " (before the first run; the result will confirm)"
+    getattr(st, level)(f"**{title}**{suffix}: {text}")
+    if ss.agent_mode == "replay" and expected_mode() == "llm":
+        st.warning("The LLM was expected but the run fell back to offline replay. See the warnings below.")
 
 
 def render_dashboard() -> None:
@@ -191,24 +223,41 @@ def render_agent() -> None:
             with st.expander(f"Agent trace ({len(ss.trace)} events)", expanded=False):
                 for event in ss.trace:
                     st.markdown(event_line(event))
-    for warning in ss.agent_warnings:
-        st.warning(warning)
+    warnings = trace_warnings()
+    if warnings:
+        st.markdown("**Agent warnings**")
+        for warning in warnings:
+            st.warning(warning)
     st.caption(f"Agent backend: {ss.agent_backend}")
 
 
 def render_evidence() -> None:
+    ok, documents = call("Loading documents", ss.service.list_documents)
+    trust = trust_map(documents) if ok else {}
+    if ok:
+        st.markdown("**Documents and trust**")
+        st.caption("Verified documents come from the reviewed source registry. Anything else is unverified: "
+                   "its claims are quarantined and never change a payment.")
+        for d in documents:
+            level = "verified" if trust[d["document_id"]] == "verified" else "unverified"
+            st.markdown(f"`{d['document_id']}` · {d.get('title', '')} · {trust_badge(level)}")
     if not ss.requirements:
         return
     st.markdown("**Evidence per requirement**")
     for r in ss.requirements:
+        level = requirement_trust(r, trust)
         with st.container(border=True):
-            st.markdown(f"**{r.invoice_id}** · `{r.document_id}`")
+            st.markdown(f"**{r.invoice_id}** · `{r.document_id}` · {trust_badge(level)}")
             st.markdown(f"> {r.evidence}")
             terms = [f"due {r.due_date}", f"late fee {dollars(r.late_fee_cents)}",
                      f"operational loss {dollars(r.operational_loss_cents)}"]
             if r.discount_percent:
                 terms.append(f"{r.discount_percent}% discount by {r.discount_deadline}")
             st.caption("Proposed terms: " + " · ".join(terms) + ". The engine re-verifies these against the document.")
+            if level == "unverified":
+                st.caption("This source is unverified, so the engine ignores these terms and treats the invoice at face value.")
+            if getattr(r, "corroborated_by", None):
+                st.caption(f"Corroborated by `{r.corroborated_by}`.")
 
 
 def render_plan() -> None:
@@ -219,14 +268,16 @@ def render_plan() -> None:
     if plan:
         ok, pos = call("Loading cash position", ss.service.get_cash_position)
         if ok and not plan_is_current(plan, pos):
-            ss.plan = ss.approved_plan_id = plan = None
+            ss.plan = ss.approved_plan_id = ss.explanation = plan = None
             st.warning("The financial state changed, so the old plan was discarded. Create a new plan.")
     if not plan:
         st.caption("Plan executed. Create a new plan to continue." if ss.last_run else "No plan yet.")
         return
+    explanation = ss.explanation or {}
+    discounts = {d["invoice_id"]: d for d in explanation.get("discounts", [])}
     cols = st.columns(3)
     cols[0].metric("Total to pay", dollars(plan["total_cents"]))
-    cols[1].metric("Cash after", dollars(plan["cash_after_cents"]))
+    cols[1].metric("Cash after", dollars(plan["cash_after_cents"]), delta=dollars(-plan["total_cents"]), delta_color="off")
     cols[2].metric("Estimated avoided cost", dollars(plan["estimated_avoided_cost_cents"]))
     floor = plan["reserve_cents"] + plan["upcoming_obligation_cents"]
     if plan["cash_after_cents"] >= floor:
@@ -235,17 +286,40 @@ def render_plan() -> None:
     else:
         st.error("This plan would breach protected cash.")
     st.caption(f"Plan ID `{plan['plan_id']}`")
-    st.markdown("**Payments**")
+
+    st.markdown("**Before and after cash**")
+    chart = pd.DataFrame(cash_chart_rows(plan)).set_index("Item")
+    left, right = st.columns([3, 2])
+    left.bar_chart(chart, y="USD")
+    right.dataframe(chart.assign(USD=[dollars(round(v * 100)) for v in chart["USD"]]).rename(columns={"USD": "Amount"}))
+
+    st.markdown("**Payments (what to pay and why)**")
     if plan["payments"]:
-        st.dataframe(pd.DataFrame(payment_rows(plan)), hide_index=True)
         for p in plan["payments"]:
-            with st.expander(f"Evidence for {p['invoice_id']} ({p['document_id']})"):
+            with st.container(border=True):
+                st.markdown(f"**{p['invoice_id']}** · {p['vendor']} · {trust_badge(p.get('trust', 'verified'))}")
+                st.markdown(payment_breakdown(p, discounts.get(p["invoice_id"])))
+                st.markdown(payment_reason(p))
+                st.caption(f"Source `{p['document_id']}`:")
                 st.markdown(f"> {p['evidence']}")
+        if explanation:
+            st.markdown("**How the total adds up**")
+            st.info(explanation["summary"])
+            st.caption(f"Face {dollars(explanation['face_total_cents'])} − discounts "
+                       f"{dollars(explanation['discount_total_cents'])} = {dollars(explanation['total_cents'])}")
+            with st.expander("Who decides what"):
+                for key, text in explanation.get("provenance", {}).items():
+                    st.markdown(f"**{key.replace('_', ' ').capitalize()}:** {text}")
     else:
         st.info("Nothing can be paid safely right now.")
+
     st.markdown("**Deferred (why not paid)**")
     if plan["deferred"]:
-        st.dataframe(pd.DataFrame(deferred_rows(plan)), hide_index=True)
+        for d in plan["deferred"]:
+            with st.container(border=True):
+                badge = ":red-badge[unverified, ignored]" if d["reason"].lower().startswith("unverified source") else ""
+                st.markdown(f"**{d['invoice_id']}** · {d['vendor']} · {deferred_label(d['reason'])} {badge}")
+                st.markdown(d["reason"])
     else:
         st.caption("Nothing deferred.")
 
@@ -300,6 +374,7 @@ def main() -> None:
     _init()
     st.title("💸 CashPilot")
     st.caption("An AI agent proposes, a deterministic engine decides, you approve. Sandbox only.")
+    banner_slot = st.container()
     notice_slot = st.container()
     render_sidebar()
     render_dashboard()
@@ -311,6 +386,8 @@ def main() -> None:
     render_execute()
     st.divider()
     render_ledger()
+    with banner_slot:
+        render_mode_banner()
     with notice_slot:
         for level, message in ss.notices:
             getattr(st, level)(message)

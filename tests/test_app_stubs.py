@@ -71,3 +71,28 @@ def test_wiring_falls_back_to_stubs(monkeypatch):
     agent, a_backend = wiring.make_agent()
     assert (s_backend, a_backend) == ("stub", "stub")
     service.close()
+
+
+def test_stub_explain_plan_and_scenarios_match_real_shapes(service):
+    from cashpilot.service import CashPilotService
+
+    real = CashPilotService()
+    assert [s["name"] for s in service.list_scenarios()] == [s["name"] for s in real.list_scenarios()]
+    for svc in (service, real):
+        svc.apply_scenario("payroll_run")
+        reqs = list(StubAgent().run(ReadOnlyView(svc)).requirements)
+        plan = svc.plan(reqs)
+        assert plan["total_cents"] == 1_050_000
+        info = svc.explain_plan(plan["plan_id"])
+        json.dumps(info)
+        assert info["face_total_cents"] == 1_050_000 and info["discount_total_cents"] == 0 and info["discounts"] == []
+        assert set(info) >= {"plan_id", "face_total_cents", "discount_total_cents", "total_cents", "discounts", "summary", "provenance"}
+        svc.execute(plan["plan_id"], "k")
+        assert svc.apply_scenario("customer_receipt")["cash_cents"] == 2_050_000
+        again = svc.apply_scenario("customer_receipt")  # inflow applies once
+        assert again["cash_cents"] == 2_050_000
+        plan = svc.plan([r for r in reqs if r.invoice_id in {i["id"] for i in svc.list_outstanding_invoices()}])
+        info = svc.explain_plan(plan["plan_id"])
+        assert info["discount_total_cents"] == 15_000 and info["discounts"][0]["invoice_id"] == "SOFT-001"
+        with pytest.raises(ValidationError):
+            svc.explain_plan("nope")
