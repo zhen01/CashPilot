@@ -126,3 +126,13 @@ _Add a line: `[from stream] → [owner]: what and why`. Owners tick it off when 
 ## Open items for the user
 - LLM provider and key: the code assumes `OPENAI_API_KEY` (`openai` is already in the `app` extra). Without it, only replay mode runs.
 - GitHub push access from the workspace is not configured (see the workspace skill); branches are local until then.
+
+# P0 integration — event-driven treasury workspace
+
+- [x] Combine `integration/audit` and `feature/treasury-workspace-ui`.
+- [x] Make the integrated workspace the original launch command's default UI; retain the manual UI in `app/legacy_app.py`.
+- [x] Synthetic scenario events trigger a fresh audited investigation and deterministic plan automatically. No-op events retain the pending plan.
+- [x] Show previous and replacement recommendations with invoice-level differences, and record their relationship in the audit trail.
+- [x] Invalidate prior approvals across financial state revisions; require explicit approval for replacement plans, including when financial state returns to its prior values.
+- [x] Show event provenance, recorded decision changes, Decision Passports and audit integrity in Trust Center.
+- [x] Full suite: 276 passed, 1 skipped (offline replay and mocked live mode; no live provider key required).

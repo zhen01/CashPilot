@@ -10,7 +10,7 @@ import sys
 from streamlit.testing.v1 import AppTest
 
 APP = Path(__file__).resolve().parents[1] / "app"
-APP_FILE = str(APP / "streamlit_app.py")
+APP_FILE = str(APP / "legacy_app.py")
 if str(APP) not in sys.path:
     sys.path.insert(0, str(APP))
 

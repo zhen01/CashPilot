@@ -38,7 +38,6 @@ from helpers import (  # noqa: E402
     trust_map,
 )
 
-st.set_page_config(page_title="CashPilot", page_icon=None, layout="wide")
 
 KIND_LABELS = {
     "thought": "thought",
@@ -96,6 +95,7 @@ def _clear_flow(keep_agent: bool = False) -> None:
     ss.approval = None
     ss.last_run = None
     if not keep_agent:
+        ss.event_review = None
         ss.run_id = None
         ss.trace = []
         ss.requirements = []
@@ -278,6 +278,43 @@ def start_agent():
     return agent, live
 
 
+def investigate(trigger: str, on_event=None) -> bool:
+    """Investigate once with fresh, run-scoped read-only tools. No execution."""
+    _clear_flow()
+    key = current_key()
+    agent, live = start_agent()
+    ss.run_live_requested = live
+
+    def capture(event):
+        ss.trace.append(scrub_obj(event.to_dict(), key))
+        if on_event:
+            on_event(ss.trace[-1])
+
+    tools = ReadOnlyView(ss.service)
+    if auditable():
+        ok, run_id = call("Starting the audited run", ss.service.begin_run, trigger, ss.identity)
+        if not ok:
+            return False
+        ss.run_id = run_id
+        ok, recorded_tools = call("Preparing recorded tools", ss.service.tools_for_run, run_id)
+        if not ok:
+            return False
+        tools = ReadOnlyView(recorded_tools)
+    ok, result = call("Agent run", agent.run, tools, capture)
+    if ok and ss.run_id:
+        ok, _ = call("Recording the agent result", ss.service.record_agent_result, ss.run_id, result)
+    if not ok:
+        ss.agent_mode = "replay" if live else None
+        ss.fallback_reason = ss.fallback_reason or "the agent run failed"
+        return False
+    ss.requirements = list(result.requirements)
+    ss.agent_mode = result.mode
+    ss.agent_warnings = [scrub(w, key) for w in result.warnings]
+    if live and result.mode != "llm":
+        ss.fallback_reason = (trace_warnings() or [ss.fallback_reason or "no reason was reported"])[0][:300]
+    return True
+
+
 def render_agent() -> None:
     theme.eyebrow("Step 1")
     st.subheader("Investigate")
@@ -286,42 +323,13 @@ def render_agent() -> None:
     clicked = st.button("Run agent", key="run_agent", type="primary")
     area = st.container()
     if clicked:
-        ss.trace, ss.requirements, ss.agent_warnings, ss.fallback_reason = [], [], [], ""
-        _clear_flow(keep_agent=True)
-        key = current_key()
         with area:
             with st.status("Agent investigating…", expanded=True) as status:
                 live_box = st.container()
-                agent, live = start_agent()
-                ss.run_live_requested = live
-
-                def on_event(event) -> None:
-                    ss.trace.append(scrub_obj(event.to_dict(), key))
-                    live_box.markdown(event_line(ss.trace[-1]))
-
-                tools = ReadOnlyView(ss.service)
-                run_id = None
-                if auditable():
-                    ok_run, run_id = call("Starting the audited run", ss.service.begin_run, "ui:run_agent", ss.identity)
-                    if ok_run:
-                        ss.run_id = run_id
-                        ok_tools, recorded_tools = call("Preparing recorded tools", ss.service.tools_for_run, run_id)
-                        if ok_tools:
-                            tools = ReadOnlyView(recorded_tools)
-                ok, result = call("Agent run", agent.run, tools, on_event)
-                if ok and run_id:
-                    call("Recording the agent result", ss.service.record_agent_result, run_id, result)
-                if ok:
-                    ss.requirements = list(result.requirements)
-                    ss.agent_mode = result.mode
-                    ss.agent_warnings = [scrub(w, key) for w in result.warnings]
-                    if live and result.mode != "llm":
-                        ss.fallback_reason = (trace_warnings() or [ss.fallback_reason or "no reason was reported"])[0][:300]
+                if investigate("ui:run_agent", lambda event: live_box.markdown(event_line(event))):
                     status.update(label=f"Agent finished: {len(ss.requirements)} requirement(s) proposed",
                                   state="complete")
                 else:
-                    ss.agent_mode = "replay" if live else None
-                    ss.fallback_reason = ss.fallback_reason or "the LLM run failed"
                     status.update(label="Agent failed", state="error")
     elif ss.trace:
         with area:
@@ -561,6 +569,12 @@ def render_passport(pid, passport: dict) -> None:
                 value = _why_selected(recorded.get("optimizer"), passport.get("invoice_id"))
             st.markdown(f"**{title}**")
             render_section(value)
+            if key == "trigger" and recorded.get("financial_event"):
+                st.markdown("**Financial event · original state change**")
+                render_section(recorded["financial_event"])
+            if key == "optimizer" and recorded.get("replan"):
+                st.markdown("**Replanning · recorded decision changes**")
+                render_section(recorded["replan"])
     generated = passport.get("generated") or {}
     with st.container(border=True, key=f"generated_{pid}"):
         st.markdown("**Generated explanation (not a recorded event)**")
@@ -702,6 +716,7 @@ def render_sidebar() -> None:
 
 
 def main() -> None:
+    st.set_page_config(page_title="CashPilot", page_icon=None, layout="wide")
     theme.inject()
     _init()
     theme.wordmark()
@@ -726,4 +741,9 @@ def main() -> None:
     ss.notices = []
 
 
-main()
+if __name__ == "__main__":
+    # Keep the original port/launch command working while making the integrated
+    # treasury workspace the default experience. Legacy callbacks are reused.
+    from treasury_workspace import main as treasury_main
+
+    treasury_main()

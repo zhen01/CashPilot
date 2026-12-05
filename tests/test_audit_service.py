@@ -180,6 +180,23 @@ def test_approval_is_bound_to_exact_plan_id(svc):
         svc.execute(second["plan_id"], "k")
 
 
+def test_financial_events_permanently_supersede_previous_approval(svc):
+    reqs = load_requirements()
+    original = svc.plan(reqs)
+    svc.approve(original["plan_id"], "me")
+    svc.apply_scenario("payroll_run")
+    svc.apply_scenario("baseline")  # same balances as original, but a new event revision
+    new = svc.plan(reqs)
+    assert new["plan_id"] != original["plan_id"]
+    with pytest.raises(ValidationError, match="superseded"):
+        svc.execute(original["plan_id"], "old")
+    with pytest.raises(ValidationError, match="superseded"):
+        svc.approve(original["plan_id"], "me")
+    with pytest.raises(ValidationError, match="approval required"):
+        svc.execute(new["plan_id"], "new")
+    assert not svc.get_ledger()
+
+
 def test_default_service_needs_no_approval():
     svc = CashPilotService()
     view = svc.plan(load_requirements())

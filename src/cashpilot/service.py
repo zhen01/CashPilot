@@ -126,6 +126,7 @@ class CashPilotService:
             self._plan_meta.clear()
             self._runs.clear()
             self._last_scenario_event_id = None
+            self._scenario_revision = 0
 
     def close(self) -> None:
         with self._lock:
@@ -246,6 +247,8 @@ class CashPilotService:
             event = self._audit.append("scenario_applied", run_id=run_id, inputs={"name": name},
                                        outputs={"before": before, "after": after})
             self._last_scenario_event_id = event["event_id"]
+            if before != after:
+                self._scenario_revision += 1
             return after
 
     def scenario_history(self) -> list[JsonDict]:
@@ -283,7 +286,8 @@ class CashPilotService:
                 validation=self._policy_checks(view, state, reqs))
             previous = self._plan_meta.get(plan_id)
             approval = previous["approval"] if previous and previous["docs"] == docs else None
-            self._plan_meta[plan_id] = {"run_id": run_id, "event_id": event["event_id"], "docs": docs, "approval": approval}
+            self._plan_meta[plan_id] = {"run_id": run_id, "event_id": event["event_id"], "docs": docs, "approval": approval,
+                                        "scenario_revision": self._scenario_revision}
             self._plans[plan_id] = (plan, reqs, tuple(i["id"] for i in invoices))
             return view
 
@@ -300,7 +304,7 @@ class CashPilotService:
             raise ValidationError(f"unsupported requirement: {exc}") from exc
         state = self.engine.state()
         invoices = self.engine.outstanding()
-        plan_id = self._plan_id(state, plan, reqs)
+        plan_id = self._plan_id(state, plan, reqs, self._scenario_revision)
         return plan_id, plan, reqs, state, invoices, candidates, self._view(plan_id, plan, reqs, state, invoices, candidates)
 
     # ----- audit helpers -----
@@ -378,9 +382,10 @@ class CashPilotService:
                 "passed": all(ok for _, ok, _ in checks)}
 
     @staticmethod
-    def _plan_id(state: dict, plan: Plan, reqs: tuple[Requirement, ...]) -> str:
+    def _plan_id(state: dict, plan: Plan, reqs: tuple[Requirement, ...], scenario_revision: int = 0) -> str:
         body = {
             "state": state,
+            "scenario_revision": scenario_revision,
             "payments": [list(p) for p in plan.payments],
             "requirements": sorted((asdict(r) for r in reqs), key=lambda r: r["invoice_id"]),
         }
@@ -502,6 +507,8 @@ class CashPilotService:
         existing = {row["idempotency_key"] for row in self.engine.ledger()}
         replayed = bool(keys) and all(key in existing for key in keys)
         if not replayed:
+            if meta["scenario_revision"] != self._scenario_revision:
+                raise ValidationError("plan is stale: a financial event superseded it; replan")
             if self._require_approval and not meta["approval"]:
                 raise ValidationError("approval required")
             for doc, sha in meta["docs"].items():
@@ -634,6 +641,8 @@ class CashPilotService:
             meta = self._plan_meta.get(plan_id) if isinstance(plan_id, str) else None
             if meta is None:
                 raise ValidationError("unknown plan_id; create a new plan")
+            if meta["scenario_revision"] != self._scenario_revision:
+                raise ValidationError("plan is stale: a financial event superseded it; replan")
             event = self._audit.append(
                 "plan_approved", run_id=meta["run_id"], parent_event_id=meta["event_id"], actor=approver, plan_id=plan_id,
                 component="human", approval={"approver": approver, "method": "explicit_approve_call", "plan_id": plan_id},
@@ -643,6 +652,24 @@ class CashPilotService:
 
     def audit_events(self, run_id: str | None = None) -> list[JsonDict]:
         return self._audit.events(run_id)
+
+    def record_replan(self, previous_plan_id: str, replacement_plan_id: str) -> JsonDict:
+        """Record the deterministic decision delta between two issued plans."""
+        with self._lock:
+            if previous_plan_id not in self._plans or replacement_plan_id not in self._plans:
+                raise ValidationError("unknown plan_id; create a new plan")
+            old, new = self._plans[previous_plan_id][0], self._plans[replacement_plan_id][0]
+            meta = self._plan_meta[replacement_plan_id]
+            before, after = dict(old.payments), dict(new.payments)
+            return self._audit.append(
+                "replan_completed", run_id=meta["run_id"], parent_event_id=meta["event_id"],
+                component="engine", plan_id=replacement_plan_id,
+                inputs={"previous_plan_id": previous_plan_id},
+                outputs={"replacement_plan_id": replacement_plan_id,
+                         "payment_changes": [{"invoice_id": iid, "before_cents": before.get(iid, 0),
+                                              "after_cents": after.get(iid, 0)}
+                                             for iid in sorted(before.keys() | after.keys())],
+                         "previous_total_cents": old.total_cents, "replacement_total_cents": new.total_cents})
 
     def verify_audit(self) -> JsonDict:
         return self._audit.verify()
@@ -687,6 +714,14 @@ class CashPilotService:
                     "optimizer": plan_event, "policy_checks": policy, "approval": approval, "execution": pay,
                     "reconciliation": reconciliation}
         missing = [name for name, value in recorded.items() if not value]
+        # Optional event-specific provenance; manual runs keep the original shape.
+        financial_event = next((e for e in before if trigger and e["event_id"] == trigger["parent_event_id"]
+                                and e["event_type"] == "scenario_applied"), None)
+        replan = latest("replan_completed")
+        if financial_event:
+            recorded["financial_event"] = financial_event
+        if replan:
+            recorded["replan"] = replan
         if not integrity["ok"]:
             missing.append("integrity")
         return {

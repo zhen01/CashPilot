@@ -47,6 +47,10 @@ Verbatim evidence only proves that a sentence exists in a file. Each document ha
 
 ## Demo sequence
 
+**Treasury workspace (recommended hackathon demo):** Click **Investigate & optimize** on Overview to get a baseline recommendation. Open **Scenario & reset** in the sidebar, choose **Payroll run due**, and click **Publish event & replan**. A synthetic event triggers a new audited investigation and optimizer run; the side-by-side decision impact shows which payments changed and why. The superseded plan cannot execute, even if cash later returns to the same state. Open Payments to review and explicitly approve the replacement, then execute in the sandbox. In Trust Center, inspect Decision Passports and verify/export the audit chain. This is a session-local simulated event workflow, not a live bank feed or background monitoring service.
+
+The older single-page UI remains available via `app/legacy_app.py` for manual step-by-step investigation and the following demo sequence:
+
 1. Dashboard: $25,000 cash, $10,000 reserve, five invoices. Note the agent-mode banner.
 2. Apply scenario **payroll_run** (a $4,000 obligation) **before** executing.
 3. Run the agent and read the trace, evidence, and trust badges. The unverified vendor notice is flagged and ignored.
