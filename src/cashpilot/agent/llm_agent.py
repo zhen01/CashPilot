@@ -168,22 +168,23 @@ class LLMAgent:
             for call in calls:
                 name = _get(_get(call, "function"), "name")
                 raw_args = _get(_get(call, "function"), "arguments")
+                call_id = tracer.new_call_id()
                 try:
                     arguments = dispatcher.parse_arguments(raw_args)
                 except ValueError as exc:
                     arguments = {}
-                    tracer.warn(f"{name}: {exc}")
-                tracer.emit("tool_call", f"Calling {name}", tool=name, arguments=arguments)
+                    tracer.warn(f"{name}: {exc}", call_id=call_id)
+                tracer.emit("tool_call", f"Calling {name}", tool=name, arguments=arguments, call_id=call_id)
                 result = dispatcher.call_json(name, arguments)
                 payload = json.loads(result)
                 if isinstance(payload, dict) and "error" in payload:
-                    tracer.warn(f"{name} failed: {payload['error']}")
+                    tracer.warn(f"{name} failed: {payload['error']}", call_id=call_id)
                 elif name == "read_document" and isinstance(payload, dict):
                     documents[str(arguments.get("document_id"))] = str(payload.get("text", ""))
                 elif name == "list_documents":
                     trust.update(trust_map(payload))
                 tracer.emit("tool_result", f"{name} returned {len(result)} characters",
-                            tool=name, arguments=arguments)
+                            tool=name, arguments=arguments, call_id=call_id)
                 messages.append({"role": "tool", "tool_call_id": _get(call, "id"), "content": result})
         return None  # unreachable: the last step never offers tools
 
@@ -202,11 +203,15 @@ class LLMAgent:
             tracer.warn(f"LLM did not return valid requirements JSON: {type(exc).__name__}: {exc}")
             return None
         if not trust:  # the model never listed documents; ask ourselves so trust is known
-            tracer.emit("tool_call", "Calling list_documents (trust check)", tool="list_documents")
+            call_id = tracer.new_call_id()
+            tracer.emit("tool_call", "Calling list_documents (trust check)", tool="list_documents", call_id=call_id)
             try:
-                trust.update(trust_map(dispatcher.call("list_documents")))
+                listed = dispatcher.call("list_documents")
+                trust.update(trust_map(listed))
+                tracer.emit("tool_result", "list_documents returned trust levels", tool="list_documents", call_id=call_id)
             except Exception as exc:
-                tracer.warn(f"list_documents failed: {type(exc).__name__}: {exc}; treating every document as unverified")
+                tracer.warn(f"list_documents failed: {type(exc).__name__}: {exc}; treating every document as unverified",
+                            call_id=call_id)
         requirements: list[Requirement] = []
         quarantined: set[tuple[str, str]] = set()
         for index, item in enumerate(items):

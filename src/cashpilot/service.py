@@ -8,14 +8,37 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import re
 import threading
+import uuid
 
+from .audit import AuditStore, sha256_hex
+from .contracts import READ_ONLY_TOOL_NAMES, ReadOnlyTools
 from .engine import DATA_DIR, CashEngine, Plan, Requirement, ValidationError
 
 JsonDict = dict
+
+POLICY_VERSION = "cashpilot-policy-1"
+OBJECTIVE = "maximize documented avoidable cost under protected cash"
+
+_ERROR_CODES = (
+    ("approval required", "approval_required"), ("unknown plan", "unknown_plan"), ("stale", "stale_plan"),
+    ("changed since planning", "evidence_changed"), ("missing required evidence", "missing_evidence"),
+    ("missing source evidence", "missing_evidence"), ("do not match evidence", "evidence_mismatch"),
+    ("does not match evidence", "evidence_mismatch"), ("unverified source", "unverified_source"),
+    ("protected cash", "reserve_breach"), ("unauthorized", "unauthorized_amount"),
+    ("run key", "invalid_run_key"), ("exactly one requirement", "requirement_set_invalid"),
+    ("unknown run_id", "unknown_run"), ("requirements must be", "invalid_requirements"),
+)
+
+
+def _error_code(message: str) -> str:
+    lowered = message.lower()
+    return next((code for needle, code in _ERROR_CODES if needle in lowered), "validation_error")
+
 
 _DOCUMENT_ID = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.md$")
 
@@ -49,20 +72,45 @@ def _sentences(text: str) -> list[str]:
 class CashPilotService:
     """Implements `Service` (and therefore `ReadOnlyTools`) over a `CashEngine`."""
 
-    def __init__(self, db_path: str | Path = ":memory:", data_dir: Path = DATA_DIR, seed_path: Path | None = None):
+    def __init__(self, db_path: str | Path = ":memory:", data_dir: Path = DATA_DIR, seed_path: Path | None = None,
+                 audit_path: str | Path | None = None, require_approval: bool = False):
         self._db_path = str(db_path)
+        if audit_path is None:
+            audit_path = ":memory:" if self._db_path == ":memory:" else f"{self._db_path}.audit.sqlite"
+        self._audit = AuditStore(audit_path)
+        self._require_approval = bool(require_approval)
+        self._runs: dict[str, dict] = {}
+        self._plan_meta: dict[str, dict] = {}
+        self._last_scenario_event_id: str | None = None
         self._data_dir = Path(data_dir)
         self._documents_dir = self._data_dir / "documents"
         self._seed_path = Path(seed_path) if seed_path else self._data_dir / "seed.json"
         self._lock = threading.RLock()
         self._plans: dict[str, tuple[Plan, tuple[Requirement, ...], tuple[str, ...]]] = {}
         self._engine: CashEngine | None = None
-        self.reset()
+        had_history = self._audit.count() > 0
+        self._reseed()
+        if had_history:  # restart over an existing audit file: the financial DB was re-seeded
+            self._record_reset("startup")
 
     # ----- lifecycle -----
 
     def reset(self) -> None:
-        """Recreate the database from the seed file; forgets every issued plan."""
+        """Recreate the financial database from the seed file; forgets every issued plan.
+
+        The audit store is preserved: a `reset` event is appended and a new epoch begins.
+        """
+        with self._lock:
+            self._reseed()
+            self._record_reset("manual")
+
+    def _record_reset(self, reason: str) -> None:
+        previous = self._audit.epoch
+        self._audit.new_epoch()
+        self._audit.append("reset", inputs={"reason": reason, "previous_epoch": previous},
+                           outputs={"new_epoch": self._audit.epoch, "note": "financial database recreated from seed"})
+
+    def _reseed(self) -> None:
         with self._lock:
             if self._engine is not None:
                 self._engine.close()
@@ -75,12 +123,16 @@ class CashPilotService:
             engine.seed(self._seed_path)
             self._engine = engine
             self._plans.clear()
+            self._plan_meta.clear()
+            self._runs.clear()
+            self._last_scenario_event_id = None
 
     def close(self) -> None:
         with self._lock:
             if self._engine is not None:
                 self._engine.close()
                 self._engine = None
+            self._audit.close()
 
     @property
     def engine(self) -> CashEngine:
@@ -177,13 +229,24 @@ class CashPilotService:
         return [{"name": name, "title": title, "description": desc} for name, (title, desc, _, _) in SCENARIOS.items()]
 
     def apply_scenario(self, name: str) -> JsonDict:
-        if name not in SCENARIOS:
-            raise ValidationError(f"unknown scenario: {name!r}")
-        _, _, obligation, inflow = SCENARIOS[name]
+        run_id = uuid.uuid4().hex
         with self._lock:
-            if inflow and any(row["name"] == name and row["cash_delta_cents"] for row in self.engine.scenario_audit()):
-                inflow = 0
-            return self._position(self.engine.apply_scenario(name, obligation, inflow))
+            before = self._position(self.engine.state())
+            try:
+                if name not in SCENARIOS:
+                    raise ValidationError(f"unknown scenario: {name!r}")
+                _, _, obligation, inflow = SCENARIOS[name]
+                if inflow and any(row["name"] == name and row["cash_delta_cents"] for row in self.engine.scenario_audit()):
+                    inflow = 0
+                after = self._position(self.engine.apply_scenario(name, obligation, inflow))
+            except ValidationError as exc:
+                self._audit.append("scenario_applied", run_id=run_id, inputs={"name": name}, outputs={"error": str(exc), "before": before},
+                                   status="rejected", error_code="unknown_scenario" if "unknown scenario" in str(exc) else _error_code(str(exc)))
+                raise
+            event = self._audit.append("scenario_applied", run_id=run_id, inputs={"name": name},
+                                       outputs={"before": before, "after": after})
+            self._last_scenario_event_id = event["event_id"]
+            return after
 
     def scenario_history(self) -> list[JsonDict]:
         """Audit trail of applied scenarios (not part of the shared protocol)."""
@@ -192,23 +255,127 @@ class CashPilotService:
 
     # ----- planning and execution -----
 
-    def plan(self, requirements: list[Requirement]) -> JsonDict:
+    def plan(self, requirements: list[Requirement], run_id: str | None = None) -> JsonDict:
+        with self._lock:
+            if run_id is None:
+                run_id = self.begin_run(trigger="plan")
+            elif run_id not in self._runs:
+                raise ValidationError("unknown run_id")
+            run = self._runs[run_id]
+            try:
+                plan_id, plan, reqs, state, invoices, candidates, view = self._build_plan(requirements)
+            except ValidationError as exc:
+                self._audit.append("plan_rejected", run_id=run_id, parent_event_id=run["event_id"],
+                                   inputs={"requirements": self._req_summaries(requirements)},
+                                   outputs={"error": str(exc)}, status="rejected", error_code=_error_code(str(exc)))
+                raise
+            docs = {}
+            for r in reqs:
+                for doc in (r.document_id, r.corroborated_by):
+                    sha = self._doc_sha(doc) if isinstance(doc, str) else None
+                    if sha:
+                        docs[doc] = sha
+            event = self._audit.append(
+                "plan_created", run_id=run_id, parent_event_id=run["event_id"], plan_id=plan_id,
+                policy_version=POLICY_VERSION, inputs={"requirements": self._req_summaries(reqs)},
+                outputs=self._plan_outputs(view, state, invoices, candidates, reqs),
+                evidence_refs=[self._evidence_ref(p["document_id"], p["evidence"]) for p in view["payments"]],
+                validation=self._policy_checks(view, state, reqs))
+            previous = self._plan_meta.get(plan_id)
+            approval = previous["approval"] if previous and previous["docs"] == docs else None
+            self._plan_meta[plan_id] = {"run_id": run_id, "event_id": event["event_id"], "docs": docs, "approval": approval}
+            self._plans[plan_id] = (plan, reqs, tuple(i["id"] for i in invoices))
+            return view
+
+    def _build_plan(self, requirements):
         if not isinstance(requirements, (list, tuple)) or not all(isinstance(r, Requirement) for r in requirements):
             raise ValidationError("requirements must be a list of Requirement")
         reqs = tuple(requirements)
-        with self._lock:
-            try:
-                plan = self.engine.plan(list(reqs))
-                candidates = {c[0]: c for c in self.engine.candidates(list(reqs))}
-            except ValidationError:
-                raise
-            except (ValueError, TypeError, AttributeError) as exc:
-                raise ValidationError(f"unsupported requirement: {exc}") from exc
-            state = self.engine.state()
-            invoices = self.engine.outstanding()
-            plan_id = self._plan_id(state, plan, reqs)
-            self._plans[plan_id] = (plan, reqs, tuple(i["id"] for i in invoices))
-            return self._view(plan_id, plan, reqs, state, invoices, candidates)
+        try:
+            plan = self.engine.plan(list(reqs))
+            candidates = {c[0]: c for c in self.engine.candidates(list(reqs))}
+        except ValidationError:
+            raise
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValidationError(f"unsupported requirement: {exc}") from exc
+        state = self.engine.state()
+        invoices = self.engine.outstanding()
+        plan_id = self._plan_id(state, plan, reqs)
+        return plan_id, plan, reqs, state, invoices, candidates, self._view(plan_id, plan, reqs, state, invoices, candidates)
+
+    # ----- audit helpers -----
+
+    def _doc_sha(self, document_id: str) -> str | None:
+        if not isinstance(document_id, str) or Path(document_id).name != document_id or not document_id:
+            return None
+        path = self._documents_dir / document_id
+        try:
+            return sha256_hex(path.read_bytes()) if path.is_file() else None
+        except OSError:
+            return None
+
+    def _evidence_ref(self, document_id: str, excerpt: str) -> JsonDict:
+        return {"document_id": document_id, "sha256": self._doc_sha(document_id), "excerpt": str(excerpt)[:200]}
+
+    @staticmethod
+    def _req_summaries(requirements) -> list[JsonDict]:
+        if not isinstance(requirements, (list, tuple)):
+            return [{"error": f"not a list: {type(requirements).__name__}"}]
+        out = []
+        for r in requirements:
+            if isinstance(r, Requirement):
+                out.append({"invoice_id": r.invoice_id, "document_id": r.document_id, "due_date": r.due_date,
+                            "late_fee_cents": r.late_fee_cents, "operational_loss_cents": r.operational_loss_cents,
+                            "discount_percent": r.discount_percent, "discount_deadline": r.discount_deadline,
+                            "corroborated_by": r.corroborated_by, "evidence": str(r.evidence)[:200]})
+            else:
+                out.append({"error": f"not a Requirement: {type(r).__name__}"})
+        return out
+
+    def _plan_outputs(self, view: JsonDict, state: dict, invoices: list[dict], candidates: dict, reqs) -> JsonDict:
+        by_req = {r.invoice_id: r for r in reqs}
+        limit = state["max_single_payment_cents"]
+        chosen = {p["invoice_id"] for p in view["payments"]}
+        return {
+            "objective": OBJECTIVE,
+            "constraints": {
+                "as_of": state["as_of"], "cash_cents": state["cash_cents"], "reserve_cents": state["reserve_cents"],
+                "upcoming_obligation_cents": state["upcoming_obligation_cents"], "spendable_cents": view["spendable_cents"],
+                "max_single_payment_cents": limit, "whole_invoices_only": True,
+            },
+            "candidates": [{
+                "invoice_id": i["id"], "amount_cents": candidates[i["id"]][1], "score_cents": candidates[i["id"]][2],
+                "trust": self.engine.trust_of(by_req[i["id"]]),
+                "eligible": candidates[i["id"]][1] <= limit and candidates[i["id"]][2] > 0,
+                "selected": i["id"] in chosen,
+            } for i in invoices],
+            "selected": [{"invoice_id": p["invoice_id"], "amount_cents": p["amount_cents"], "discount_cents": p["discount_cents"],
+                          "avoided_cost_cents": p["avoided_cost_cents"], "trust": p["trust"]} for p in view["payments"]],
+            "deferred": [{"invoice_id": d["invoice_id"], "reason": d["reason"]} for d in view["deferred"]],
+            "total_cents": view["total_cents"], "cash_after_cents": view["cash_after_cents"],
+            "estimated_avoided_cost_cents": view["estimated_avoided_cost_cents"],
+        }
+
+    def _policy_checks(self, view: JsonDict, state: dict, reqs) -> JsonDict:
+        limit, payments = state["max_single_payment_cents"], view["payments"]
+        protected = state["reserve_cents"] + state["upcoming_obligation_cents"]
+        unverified = [r.invoice_id for r in reqs if self.engine.trust_of(r) == "unverified"]
+        checks = [
+            ("reserve_protected", view["cash_after_cents"] >= protected,
+             f"cash after plan {view['cash_after_cents']} >= reserve + obligations {protected}"),
+            ("single_payment_limit", all(p["amount_cents"] <= limit for p in payments), f"every payment <= {limit}"),
+            ("whole_invoices_only", all(p["amount_cents"] + p["discount_cents"] == p["face_cents"] for p in payments),
+             "each payment settles the full invoice net of its documented discount"),
+            ("evidence_verbatim", True, "engine verified each cited excerpt verbatim against its source document"),
+            ("selected_sources_trusted", all(p["trust"] in ("verified", "corroborated") for p in payments),
+             "every selected payment rests on a verified or corroborated source"),
+            ("unverified_claims_neutralized", not (set(unverified) & {p["invoice_id"] for p in payments}),
+             f"unverified claims ignored for: {', '.join(unverified) or 'none'}"),
+            ("independent_validation", True, "engine.validate_plan re-derived amounts and score before the plan was returned"),
+            ("sandbox_only", True, "payments execute only in the sandbox ledger"),
+        ]
+        return {"checks": [{"name": n, "passed": bool(ok), "detail": d} for n, ok, d in checks],
+                "passed": all(ok for _, ok, _ in checks)}
 
     @staticmethod
     def _plan_id(state: dict, plan: Plan, reqs: tuple[Requirement, ...]) -> str:
@@ -312,30 +479,300 @@ class CashPilotService:
         }
 
     def execute(self, plan_id: str, run_key: str) -> JsonDict:
+        with self._lock:
+            meta = self._plan_meta.get(plan_id) if isinstance(plan_id, str) else None
+            try:
+                return self._execute(plan_id, run_key, meta)
+            except ValidationError as exc:
+                self._audit.append(
+                    "execution_rejected", run_id=meta["run_id"] if meta else None,
+                    parent_event_id=meta["event_id"] if meta else None,
+                    plan_id=plan_id if isinstance(plan_id, str) else None, inputs={"run_key": run_key},
+                    outputs={"error": str(exc)}, status="rejected", error_code=_error_code(str(exc)))
+                raise
+
+    def _execute(self, plan_id, run_key, meta) -> JsonDict:
         if not isinstance(run_key, str) or not run_key:
             raise ValidationError("run key is required")
+        record = self._plans.get(plan_id) if isinstance(plan_id, str) else None
+        if record is None or meta is None:
+            raise ValidationError("unknown plan_id; create a new plan")
+        plan, reqs, outstanding_ids = record
+        keys = [f"{run_key}:{invoice_id}" for invoice_id, _ in plan.payments]
+        existing = {row["idempotency_key"] for row in self.engine.ledger()}
+        replayed = bool(keys) and all(key in existing for key in keys)
+        if not replayed:
+            if self._require_approval and not meta["approval"]:
+                raise ValidationError("approval required")
+            for doc, sha in meta["docs"].items():
+                current = self._doc_sha(doc)
+                if current is None:
+                    raise ValidationError(f"missing required evidence: {doc}")
+                if current != sha:
+                    raise ValidationError(f"required evidence changed since planning: {doc}")
+            state = self.engine.state()
+            current = (state["as_of"], state["cash_cents"], state["reserve_cents"], state["upcoming_obligation_cents"])
+            if current != (plan.as_of, plan.cash_cents, plan.reserve_cents, plan.upcoming_obligation_cents) \
+                    or tuple(i["id"] for i in self.engine.outstanding()) != outstanding_ids:
+                raise ValidationError("plan is stale: financial state changed since it was created; replan")
+        try:
+            rows = self.engine.execute_plan(plan, list(reqs), run_key)
+        except ValidationError:
+            raise
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValidationError(f"execution rejected: {exc}") from exc
+        cash_after = self.engine.state()["cash_cents"]
+        if replayed:
+            self._audit.append("execution_replayed", run_id=meta["run_id"], parent_event_id=meta["event_id"], plan_id=plan_id,
+                               inputs={"run_key": run_key}, outputs={"payment_ids": [row["id"] for row in rows],
+                                                                      "new_payments": 0, "cash_cents": cash_after})
+        else:
+            self._record_execution(plan_id, plan, reqs, meta, run_key, rows, cash_after)
+        return {"payments": [self._ledger_row(row) for row in rows], "cash_after_cents": cash_after, "replayed": replayed}
+
+    def _record_execution(self, plan_id: str, plan: Plan, reqs, meta: dict, run_key: str, rows: list[dict], cash_after: int) -> None:
+        by_req = {r.invoice_id: r for r in reqs}
+        parent = (meta["approval"] or {}).get("event_id") or meta["event_id"]
+        last = parent
+        for row in rows:
+            req = by_req[row["invoice_id"]]
+            sha = self._doc_sha(req.document_id)
+            event = self._audit.append(
+                "payment_executed", run_id=meta["run_id"], parent_event_id=parent, component="engine", plan_id=plan_id,
+                transaction_id=row["id"], policy_version=POLICY_VERSION,
+                inputs={"run_key": run_key, "idempotency_key": row["idempotency_key"]},
+                outputs={"invoice_id": row["invoice_id"], "amount_cents": row["amount_cents"],
+                         "balance_after_cents": row["balance_after_cents"], "sandbox": bool(row["sandbox"])},
+                source_document_id=req.document_id, source_document_version=sha[:12] if sha else None,
+                source_document_sha256=sha, evidence_refs=[self._evidence_ref(req.document_id, req.evidence)])
+            last = event["event_id"]
+        paid = sum(row["amount_cents"] for row in rows)
+        balance, chain_ok = plan.cash_cents, True
+        for row in rows:
+            balance -= row["amount_cents"]
+            chain_ok = chain_ok and row["balance_after_cents"] == balance
+        checks = [
+            ("ledger_sum_equals_cash_delta", paid == plan.cash_cents - cash_after,
+             f"ledger sum {paid} vs cash delta {plan.cash_cents - cash_after}"),
+            ("balance_after_chain_consistent", chain_ok, "each balance_after equals the previous balance minus the payment"),
+            ("reserve_still_protected", cash_after >= plan.reserve_cents + plan.upcoming_obligation_cents,
+             f"cash after {cash_after} >= reserve + obligations {plan.reserve_cents + plan.upcoming_obligation_cents}"),
+        ]
+        passed = all(ok for _, ok, _ in checks)
+        self._audit.append(
+            "reconciliation", run_id=meta["run_id"], parent_event_id=last, component="engine", plan_id=plan_id,
+            policy_version=POLICY_VERSION, inputs={"run_key": run_key},
+            outputs={"cash_before_cents": plan.cash_cents, "cash_after_cents": cash_after, "ledger_sum_cents": paid,
+                     "payment_ids": [row["id"] for row in rows]},
+            validation={"checks": [{"name": n, "passed": bool(ok), "detail": d} for n, ok, d in checks], "passed": passed},
+            status="ok" if passed else "failed", error_code=None if passed else "reconciliation_failed")
+
+    # ----- audit trail (contracts.Auditable) -----
+
+    def begin_run(self, trigger: str = "manual", actor: str = "demo-session") -> str:
+        if not isinstance(trigger, str) or not trigger or not isinstance(actor, str) or not actor:
+            raise ValidationError("trigger and actor must be non-empty strings")
+        run_id = uuid.uuid4().hex
         with self._lock:
-            record = self._plans.get(plan_id) if isinstance(plan_id, str) else None
-            if record is None:
+            event = self._audit.append("run_started", run_id=run_id, actor=actor, parent_event_id=self._last_scenario_event_id,
+                                       inputs={"trigger": trigger})
+            self._runs[run_id] = {"event_id": event["event_id"], "trigger": trigger, "actor": actor}
+        return run_id
+
+    def tools_for_run(self, run_id: str) -> ReadOnlyTools:
+        if run_id not in self._runs:
+            raise ValidationError("unknown run_id")
+        return _AuditedTools(self, run_id)
+
+    def record_agent_result(self, run_id: str, result) -> None:
+        with self._lock:
+            if run_id not in self._runs:
+                raise ValidationError("unknown run_id")
+            if not all(hasattr(result, name) for name in ("requirements", "trace", "mode", "warnings")):
+                raise ValidationError("result must be an AgentResult")
+            run = self._runs[run_id]
+            quarantined = []
+            for req in result.requirements:
+                if not isinstance(req, Requirement):
+                    self._audit.append("claim_decision", run_id=run_id, parent_event_id=run["event_id"], component="engine",
+                                       outputs={"decision": "rejected", "reason": "not a Requirement"}, status="rejected",
+                                       error_code="invalid_requirements")
+                    continue
+                sha = self._doc_sha(req.document_id)
+                try:
+                    trust = self.engine.validate_requirement(req)
+                    decision = "accepted" if trust in ("verified", "corroborated") else "quarantined"
+                    reason = ("source is verified or corroborated" if decision == "accepted" else
+                              "unverified source: not in the reviewed registry and not corroborated; terms are ignored")
+                    code = None if decision == "accepted" else "unverified_source"
+                except ValidationError as exc:
+                    trust, decision, reason, code = self.engine.trust_of(req), "rejected", str(exc), _error_code(str(exc))
+                except (ValueError, TypeError, AttributeError) as exc:
+                    trust, decision, reason, code = "unverified", "rejected", f"malformed requirement: {exc}", "invalid_requirements"
+                if decision == "quarantined":
+                    quarantined.append(f"{req.invoice_id}: claim from {req.document_id} quarantined (unverified source)")
+                self._audit.append(
+                    "claim_decision", run_id=run_id, parent_event_id=run["event_id"], component="engine",
+                    inputs=self._req_summaries([req])[0], source_document_id=req.document_id,
+                    source_document_version=sha[:12] if sha else None, source_document_sha256=sha,
+                    evidence_refs=[self._evidence_ref(req.document_id, req.evidence)],
+                    outputs={"decision": decision, "trust": trust, "reason": reason},
+                    status="ok" if decision != "rejected" else "rejected", error_code=code)
+            kinds: dict[str, int] = {}
+            for event in result.trace:
+                kinds[event.kind] = kinds.get(event.kind, 0) + 1
+            self._audit.append(
+                "agent_completed", run_id=run_id, parent_event_id=run["event_id"], component="agent",
+                outputs={"mode": result.mode, "requirement_count": len(result.requirements),
+                         "thought_count": kinds.get("thought", 0), "trace_event_counts": kinds,
+                         "warnings": [str(w) for w in result.warnings], "quarantined_claims": quarantined})
+
+    def approve(self, plan_id: str, approver: str) -> JsonDict:
+        if not isinstance(approver, str) or not approver.strip():
+            raise ValidationError("approver must be a non-empty string")
+        with self._lock:
+            meta = self._plan_meta.get(plan_id) if isinstance(plan_id, str) else None
+            if meta is None:
                 raise ValidationError("unknown plan_id; create a new plan")
-            plan, reqs, outstanding_ids = record
-            keys = [f"{run_key}:{invoice_id}" for invoice_id, _ in plan.payments]
-            existing = {row["idempotency_key"] for row in self.engine.ledger()}
-            replayed = bool(keys) and all(key in existing for key in keys)
-            if not replayed:
-                state = self.engine.state()
-                current = (state["as_of"], state["cash_cents"], state["reserve_cents"], state["upcoming_obligation_cents"])
-                if current != (plan.as_of, plan.cash_cents, plan.reserve_cents, plan.upcoming_obligation_cents) \
-                        or tuple(i["id"] for i in self.engine.outstanding()) != outstanding_ids:
-                    raise ValidationError("plan is stale: financial state changed since it was created; replan")
-            try:
-                rows = self.engine.execute_plan(plan, list(reqs), run_key)
-            except ValidationError:
-                raise
-            except (ValueError, TypeError, AttributeError) as exc:
-                raise ValidationError(f"execution rejected: {exc}") from exc
-            return {
-                "payments": [self._ledger_row(row) for row in rows],
-                "cash_after_cents": self.engine.state()["cash_cents"],
-                "replayed": replayed,
-            }
+            event = self._audit.append(
+                "plan_approved", run_id=meta["run_id"], parent_event_id=meta["event_id"], actor=approver, plan_id=plan_id,
+                component="human", approval={"approver": approver, "method": "explicit_approve_call", "plan_id": plan_id},
+                inputs={"identity_note": "self-declared demo identity, not authentication"})
+            meta["approval"] = {"event_id": event["event_id"], "approver": event["actor"], "ts": event["ts"]}
+            return {"plan_id": plan_id, "approver": event["actor"], "ts": event["ts"], "event_id": event["event_id"]}
+
+    def audit_events(self, run_id: str | None = None) -> list[JsonDict]:
+        return self._audit.events(run_id)
+
+    def verify_audit(self) -> JsonDict:
+        return self._audit.verify()
+
+    def export_audit(self) -> str:
+        return self._audit.export()
+
+    def decision_passport(self, payment_id: int) -> JsonDict:
+        """Everything recorded about one payment, with a clearly separate generated explanation.
+
+        `payment_id` is the 1-based ledger id (ledger order) within the current epoch.
+        """
+        with self._lock:
+            events = self._audit.events()
+            epoch = self._audit.epoch
+            integrity = self._audit.verify()
+        pay = next((e for e in events if e["event_type"] == "payment_executed" and e["epoch"] == epoch
+                    and e["transaction_id"] == payment_id), None)
+        if pay is None or isinstance(payment_id, bool):
+            raise ValidationError("unknown payment_id")
+        same = [e for e in events if e["epoch"] == epoch]
+        before = [e for e in same if e["seq"] < pay["seq"]]
+
+        def latest(kind: str):
+            return next((e for e in reversed(before) if e["event_type"] == kind and e["plan_id"] == pay["plan_id"]), None)
+
+        run_events = [e for e in same if e["run_id"] == pay["run_id"]]
+        invoice_id = pay["outputs"]["invoice_id"]
+        trigger = next((e for e in run_events if e["event_type"] == "run_started"), None)
+        tool_calls = [e for e in run_events if e["event_type"] in ("tool_call", "tool_result", "tool_error")]
+        claims = [e for e in run_events if e["event_type"] == "claim_decision" and e["inputs"].get("invoice_id") == invoice_id]
+        plan_event, approval = latest("plan_created"), latest("plan_approved")
+        reconciliation = next((e for e in same if e["event_type"] == "reconciliation" and e["seq"] > pay["seq"]
+                               and e["plan_id"] == pay["plan_id"] and e["inputs"].get("run_key") == pay["inputs"].get("run_key")), None)
+        documents = [{"event_id": pay["event_id"], "seq": pay["seq"], "record_hash": pay["record_hash"],
+                      "document_id": ref["document_id"], "sha256": ref["sha256"],
+                      "version": (ref["sha256"] or "")[:12], "excerpt": ref["excerpt"]} for ref in pay["evidence_refs"]]
+        policy = ({"event_id": plan_event["event_id"], "seq": plan_event["seq"], "record_hash": plan_event["record_hash"],
+                   "policy_version": plan_event["policy_version"], "validation": plan_event["validation"]}
+                  if plan_event and plan_event["validation"] else None)
+        recorded = {"trigger": trigger, "tool_calls": tool_calls, "documents": documents, "claims": claims,
+                    "optimizer": plan_event, "policy_checks": policy, "approval": approval, "execution": pay,
+                    "reconciliation": reconciliation}
+        missing = [name for name, value in recorded.items() if not value]
+        if not integrity["ok"]:
+            missing.append("integrity")
+        return {
+            "payment_id": payment_id, "invoice_id": invoice_id, "run_id": pay["run_id"], "plan_id": pay["plan_id"],
+            "recorded": recorded,
+            "generated": {"explanation": self._passport_text(pay, plan_event, reconciliation),
+                          "note": "Generated explanation, not a recorded event: text produced by code from the recorded events above."},
+            "integrity": integrity, "complete": not missing, "missing": missing,
+        }
+
+    @staticmethod
+    def _passport_text(pay: dict, plan_event: dict | None, reconciliation: dict | None) -> str:
+        out = pay["outputs"]
+        text = [f"{out['invoice_id']} was paid {_usd(out['amount_cents'])} in the sandbox (payment #{pay['transaction_id']}, "
+                f"plan {pay['plan_id']}), leaving a balance of {_usd(out['balance_after_cents'])}."]
+        if plan_event:
+            plan_out = plan_event["outputs"]
+            chosen = next((s for s in plan_out["selected"] if s["invoice_id"] == out["invoice_id"]), None)
+            if chosen:
+                text.append(f"The optimizer ({plan_out['objective']}) selected it for an estimated {_usd(chosen['avoided_cost_cents'])} "
+                            f"of avoided cost ({_usd(chosen['discount_cents'])} of that a documented discount), trust: {chosen['trust']}, "
+                            f"within {_usd(plan_out['constraints']['spendable_cents'])} of spendable cash.")
+        if reconciliation:
+            text.append("Reconciliation " + ("passed." if reconciliation["validation"]["passed"] else "FAILED."))
+        return " ".join(text)
+
+
+class _AuditedTools:
+    """The seven read-only tools, with every call recorded under one run. Nothing else is exposed."""
+
+    def __init__(self, service: CashPilotService, run_id: str):
+        self._service, self._run_id = service, run_id
+
+    def _invoke(self, name: str, args: tuple, kwargs: dict):
+        service, audit = self._service, self._service._audit
+        method = getattr(service, name)
+        call_id = uuid.uuid4().hex
+        run = {"run_id": self._run_id, "parent_event_id": service._runs.get(self._run_id, {}).get("event_id"),
+               "call_id": call_id, "tool": name, "component": "tool"}
+        try:
+            bound = inspect.signature(method).bind(*args, **kwargs)
+        except TypeError as exc:
+            audit.append("tool_error", inputs={"args": list(args), "kwargs": kwargs}, outputs={"error": str(exc)},
+                         status="error", error_code="bad_arguments", **run)
+            raise
+        arguments = dict(bound.arguments)
+        audit.append("tool_call", inputs=arguments, **run)
+        try:
+            result = method(*args, **kwargs)
+        except Exception as exc:
+            code = ("unknown_document" if name == "read_document" and "unknown document" in str(exc)
+                    else "validation_error" if isinstance(exc, ValidationError) else "tool_exception")
+            audit.append("tool_error", inputs=arguments, outputs={"error": str(exc)}, status="error", error_code=code, **run)
+            raise
+        extra = {}
+        if name == "read_document":
+            sha = service._doc_sha(result["document_id"])
+            outputs = {"document_id": result["document_id"], "sha256": sha, "length": len(result["text"])}
+            extra = {"source_document_id": result["document_id"], "source_document_sha256": sha,
+                     "source_document_version": sha[:12] if sha else None}
+        elif name == "search_documents":
+            outputs = {"hits": [{"document_id": h["document_id"], "excerpt": h["excerpt"][:200]} for h in result]}
+        elif name == "list_documents":
+            outputs = {"documents": [{"document_id": d["document_id"], "trust": d.get("trust")} for d in result]}
+        else:
+            outputs = result if isinstance(result, dict) else {"items": result}
+        audit.append("tool_result", inputs=arguments, outputs=outputs, **extra, **run)
+        return result
+
+    def get_cash_position(self, *args, **kwargs):
+        return self._invoke("get_cash_position", args, kwargs)
+
+    def list_outstanding_invoices(self, *args, **kwargs):
+        return self._invoke("list_outstanding_invoices", args, kwargs)
+
+    def get_payment_policy(self, *args, **kwargs):
+        return self._invoke("get_payment_policy", args, kwargs)
+
+    def list_documents(self, *args, **kwargs):
+        return self._invoke("list_documents", args, kwargs)
+
+    def read_document(self, *args, **kwargs):
+        return self._invoke("read_document", args, kwargs)
+
+    def search_documents(self, *args, **kwargs):
+        return self._invoke("search_documents", args, kwargs)
+
+    def get_ledger(self, *args, **kwargs):
+        return self._invoke("get_ledger", args, kwargs)

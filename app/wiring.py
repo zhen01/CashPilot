@@ -11,6 +11,7 @@ only ever receives the key a user typed into their own session.
 from __future__ import annotations
 
 import importlib
+import inspect
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -44,6 +45,15 @@ def _has_byok(module: Any | None) -> bool:
     return module is not None and all(hasattr(module, n) for n in ("build_agent", "test_connection", "SUPPORTED_MODELS"))
 
 
+def _service_kwargs(cls: Any) -> dict[str, Any]:
+    """Ask for approval enforcement when this Engine version supports it (audit contract)."""
+    try:
+        params = inspect.signature(cls).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {"require_approval": True} if "require_approval" in params else {}
+
+
 def make_service() -> tuple[Any, str]:
     """Return ``(service, backend)`` where backend is ``"engine"`` or ``"stub"``."""
     if not _force_stubs():
@@ -52,7 +62,7 @@ def make_service() -> tuple[Any, str]:
         except ImportError:
             pass
         else:
-            return CashPilotService(), "engine"
+            return CashPilotService(**_service_kwargs(CashPilotService)), "engine"
     return stubs.StubService(), "stub"
 
 

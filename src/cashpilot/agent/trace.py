@@ -25,18 +25,25 @@ class Tracer:
         self._on_event = on_event
         self.events: list[TraceEvent] = []
         self.warnings: list[str] = []
+        self._calls = 0
         self.secrets: tuple[str, ...] = ()  # strings that must never reach an event or warning
 
+    def new_call_id(self) -> str:
+        """Deterministic id, unique within this run, shared by a tool_call and its result or error."""
+        self._calls += 1
+        return f"call-{self._calls}"
+
     def emit(self, kind: TraceKind, content: str, tool: str | None = None,
-             arguments: JsonDict | None = None) -> TraceEvent:
+             arguments: JsonDict | None = None, call_id: str | None = None) -> TraceEvent:
         event = TraceEvent(step=len(self.events) + 1, kind=kind, content=scrub(content, self.secrets),
-                           tool=tool, arguments=_scrub_value(dict(arguments or {}), self.secrets))
+                           tool=tool, arguments=_scrub_value(dict(arguments or {}), self.secrets), call_id=call_id)
         self.events.append(event)
         if self._on_event is not None:
             self._on_event(event)
         return event
 
-    def warn(self, message: str) -> None:
+    def warn(self, message: str, call_id: str | None = None) -> None:
+        """Record a warning; pass call_id when it reports a failed tool call."""
         message = scrub(message, self.secrets)
         self.warnings.append(message)
-        self.emit("warning", message)
+        self.emit("warning", message, call_id=call_id)
