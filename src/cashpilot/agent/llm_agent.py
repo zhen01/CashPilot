@@ -6,12 +6,15 @@ from dataclasses import fields, replace
 import json
 import os
 import re
+import time
 from typing import Any, Callable
 
 from ..contracts import AgentResult, ReadOnlyTools, TraceEvent
 from ..engine import Requirement
 from .connection import classify_error, make_client
-from .parsing import find_invoice_line, is_verified, quarantine_message, resolve_invoice, trust_map
+from .evidence import EvidenceCache, RunContext, listed_hashes, parse_context, sha256_text
+from .parsing import (evidence_mismatches, find_invoice_line, is_verified, quarantine_message, resolve_invoice,
+                      trust_map)
 from .tools import TOOL_SCHEMAS, ToolDispatcher
 from .trace import Tracer
 
@@ -56,6 +59,36 @@ _STR_FIELDS = ("invoice_id", "document_id", "evidence", "due_date")
 _HAS_CORROBORATION = "corroborated_by" in {f.name for f in fields(Requirement)}
 
 
+class _RunState:
+    """Everything one run accumulates; kept off the agent so runs do not share mutable state."""
+
+    def __init__(self, ctx: RunContext):
+        self.ctx = ctx
+        self.documents: dict[str, str] = {}
+        self.trust: dict[str, str] = {}
+        self.listed: dict[str, str] = {}
+        self.reused: dict[str, str] = {}
+        self.outstanding: list[str] | None = None
+        self.calls = 0
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.saw_usage = False
+
+    def add_usage(self, response: Any) -> None:
+        self.calls += 1
+        usage = _get(response, "usage")
+        prompt, completion = _get(usage, "prompt_tokens"), _get(usage, "completion_tokens")
+        if type(prompt) is int and type(completion) is int:
+            self.saw_usage = True
+            self.prompt_tokens += prompt
+            self.completion_tokens += completion
+
+    def usage(self) -> dict[str, int] | None:
+        if not self.saw_usage:
+            return None
+        return {"prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens, "calls": self.calls}
+
+
 def _secrets_of(client: Any) -> tuple[str, ...]:
     key = getattr(client, "api_key", None)
     return (key,) if isinstance(key, str) and key else ()
@@ -86,6 +119,9 @@ class LLMAgent:
         self.model = model or os.environ.get("CASHPILOT_MODEL") or DEFAULT_MODEL
         self.max_steps = max_steps
         self.fallback = fallback
+        self.cache = EvidenceCache()
+        self.last_usage: dict[str, int] | None = None
+        self.last_latency_ms: int | None = None
         key = api_key.strip() if isinstance(api_key, str) else ""
         if client is None and key:
             # The key lives only inside the client object; it is never stored on the agent.
@@ -111,14 +147,16 @@ class LLMAgent:
         return self._client
 
     def run(self, tools: ReadOnlyTools,
-            on_event: Callable[[TraceEvent], None] | None = None) -> AgentResult:
+            on_event: Callable[[TraceEvent], None] | None = None,
+            context: dict[str, Any] | None = None) -> AgentResult:
+        started = time.perf_counter()
+        self.last_usage = None
         tracer = Tracer(on_event)
-        documents: dict[str, str] = {}
-        trust: dict[str, str] = {}
+        state = _RunState(parse_context(context))
         try:
             client = self._get_client()
             tracer.secrets = _secrets_of(client)
-            requirements = self._loop(client, ToolDispatcher(tools), tracer, documents, trust)
+            requirements = self._loop(client, ToolDispatcher(tools), tracer, state)
         except Exception as exc:  # LLM, network, or SDK failure: never raise into the UI
             if isinstance(exc, RuntimeError) and "no OpenAI API key" in str(exc):
                 tracer.warn("No OpenAI API key is configured, so the LLM is unavailable.")
@@ -133,17 +171,26 @@ class LLMAgent:
                 tracer.warn("Falling back to the deterministic replay agent.")
                 mode = "replay"
                 try:
-                    requirements = self.fallback.investigate(tools, tracer)
+                    requirements = self.fallback.investigate(tools, tracer, context)
                 except Exception as exc:
                     tracer.warn(f"Fallback agent failed: {type(exc).__name__}: {exc}")
         tracer.emit("final", f"Proposed {len(requirements)} requirement(s) for engine validation.")
+        self.last_usage = state.usage()  # tokens actually consumed, even if the run then fell back
+        self.last_latency_ms = round((time.perf_counter() - started) * 1000)
         return AgentResult(tuple(requirements), tuple(tracer.events), mode, tuple(tracer.warnings))
 
     def _loop(self, client: Any, dispatcher: ToolDispatcher, tracer: Tracer,
-              documents: dict[str, str], trust: dict[str, str]) -> list[Requirement] | None:
+              state: _RunState) -> list[Requirement] | None:
+        ctx = state.ctx
+        task = "Investigate all outstanding invoices and return the requirements JSON."
+        if ctx.focus:
+            task = ("Investigate ONLY these outstanding invoices and return requirements JSON for them: "
+                    + ", ".join(sorted(ctx.focus)) + ".")
+        if ctx.event_type:
+            task += f" (Triggering event type: {ctx.event_type}.)"
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": "Investigate all outstanding invoices and return the requirements JSON."},
+            {"role": "user", "content": task},
         ]
         for step in range(self.max_steps):
             last = step == self.max_steps - 1
@@ -153,11 +200,12 @@ class LLMAgent:
             if not last:
                 kwargs.update(tools=TOOL_SCHEMAS, tool_choice="auto")
             response = client.chat.completions.create(**kwargs)
+            state.add_usage(response)
             message = _get(_get(response, "choices")[0], "message")
             content = _get(message, "content") or ""
             calls = [] if last else list(_get(message, "tool_calls") or [])
             if not calls:
-                return self._finish(content, tracer, dispatcher, documents, trust)
+                return self._finish(content, tracer, dispatcher, state)
             if content.strip():
                 tracer.emit("thought", content.strip()[:500])
             messages.append({"role": "assistant", "content": content or None, "tool_calls": [
@@ -175,21 +223,47 @@ class LLMAgent:
                     arguments = {}
                     tracer.warn(f"{name}: {exc}", call_id=call_id)
                 tracer.emit("tool_call", f"Calling {name}", tool=name, arguments=arguments, call_id=call_id)
-                result = dispatcher.call_json(name, arguments)
+                cached = self._cached_document(name, arguments, state)
+                result = json.dumps({"document_id": arguments["document_id"], "text": cached}) \
+                    if cached is not None else dispatcher.call_json(name, arguments)
                 payload = json.loads(result)
                 if isinstance(payload, dict) and "error" in payload:
                     tracer.warn(f"{name} failed: {payload['error']}", call_id=call_id)
                 elif name == "read_document" and isinstance(payload, dict):
-                    documents[str(arguments.get("document_id"))] = str(payload.get("text", ""))
+                    self._note_document(str(arguments.get("document_id")), str(payload.get("text", "")),
+                                        cached is not None, tracer, state)
                 elif name == "list_documents":
-                    trust.update(trust_map(payload))
-                tracer.emit("tool_result", f"{name} returned {len(result)} characters",
-                            tool=name, arguments=arguments, call_id=call_id)
+                    state.trust.update(trust_map(payload))
+                    state.listed.update(listed_hashes(payload))
+                elif name == "list_outstanding_invoices" and isinstance(payload, list):
+                    state.outstanding = [i["id"] for i in payload if isinstance(i, dict) and isinstance(i.get("id"), str)]
+                note = (f"{name} reused cached evidence (unchanged sha256), not re-read" if cached is not None
+                        else f"{name} returned {len(result)} characters")
+                tracer.emit("tool_result", note, tool=name, arguments=arguments, call_id=call_id)
                 messages.append({"role": "tool", "tool_call_id": _get(call, "id"), "content": result})
         return None  # unreachable: the last step never offers tools
 
+    def _cached_document(self, name: str, arguments: dict[str, Any], state: _RunState) -> str | None:
+        """Cached text for read_document, only when reuse was requested and the listed hash is unchanged."""
+        document_id = arguments.get("document_id")
+        if name != "read_document" or not state.ctx.reuse or not isinstance(document_id, str):
+            return None
+        return self.cache.lookup(document_id, state.listed.get(document_id))
+
+    def _note_document(self, document_id: str, text: str, from_cache: bool, tracer: Tracer, state: _RunState) -> None:
+        state.documents[document_id] = text
+        if from_cache:
+            state.reused[document_id] = state.listed[document_id]
+            self.cache.note_reused(document_id, state.listed[document_id])
+            return
+        _, previous = self.cache.store(document_id, text, state.listed.get(document_id))
+        if previous and state.ctx.provided:
+            tracer.warn(f"Outdated: evidence for {document_id} changed since it was last read "
+                        f"(sha256 {previous[:12]} -> {sha256_text(text)[:12]}); using the current version")
+
     def _finish(self, content: str, tracer: Tracer, dispatcher: ToolDispatcher,
-                documents: dict[str, str], trust: dict[str, str]) -> list[Requirement] | None:
+                state: _RunState) -> list[Requirement] | None:
+        documents, trust = state.documents, state.trust
         text = content.strip()
         fenced = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.DOTALL)
         if fenced:
@@ -219,18 +293,26 @@ class LLMAgent:
             if requirement is None:
                 tracer.warn(f"Dropped malformed requirement #{index + 1} from the LLM")
                 continue
+            if state.ctx.focus is not None and requirement.invoice_id not in state.ctx.focus:
+                continue
             requirement = self._check_trust(requirement, tracer, documents, trust, quarantined)
             if requirement is None:
                 continue
             source = documents.get(requirement.document_id)
             if source is None:
-                tracer.warn(f"{requirement.invoice_id}: cites {requirement.document_id!r}, which was not read this run")
+                tracer.warn(f"Unsupported: {requirement.invoice_id} cites {requirement.document_id!r}, "
+                            "which was not read this run")
             elif requirement.evidence not in source:
-                tracer.warn(f"{requirement.invoice_id}: evidence is not verbatim in {requirement.document_id}")
+                tracer.warn(f"Unsupported: {requirement.invoice_id} evidence is not verbatim in {requirement.document_id}")
+            for problem in evidence_mismatches(requirement):
+                tracer.warn(f"Unsupported: {requirement.invoice_id} {problem}")
             requirements.append(requirement)
-            tracer.emit("requirement", f"{requirement.invoice_id}: {requirement.evidence}",
-                        arguments={"invoice_id": requirement.invoice_id, "document_id": requirement.document_id,
-                                   "trust": "verified" if is_verified(trust, requirement.document_id) else "unverified"})
+            arguments: dict[str, Any] = {
+                "invoice_id": requirement.invoice_id, "document_id": requirement.document_id,
+                "trust": "verified" if is_verified(trust, requirement.document_id) else "unverified"}
+            if requirement.document_id in state.reused:
+                arguments.update(reused=True, sha256=state.reused[requirement.document_id])
+            tracer.emit("requirement", f"{requirement.invoice_id}: {requirement.evidence}", arguments=arguments)
             if is_verified(trust, requirement.document_id):
                 # Surface unverified claims about this invoice that the model (correctly) did not use.
                 for doc_id, text in sorted(documents.items()):
@@ -240,6 +322,11 @@ class LLMAgent:
                         quarantined.add(key)
                         tracer.warn(quarantine_message(requirement.invoice_id, doc_id, text,
                                                        requirement.document_id, requirement))
+        proposed = {r.invoice_id for r in requirements}
+        for invoice_id in state.outstanding or []:
+            if invoice_id not in proposed and (state.ctx.focus is None or invoice_id in state.ctx.focus):
+                if not any(w.startswith(("Conflict:", "Missing evidence:")) and invoice_id in w for w in tracer.warnings):
+                    tracer.warn(f"Missing evidence: the LLM proposed no requirement for {invoice_id}")
         return requirements
 
     def _check_trust(self, req: Requirement, tracer: Tracer, documents: dict[str, str],
@@ -247,6 +334,15 @@ class LLMAgent:
         """Enforce the source-trust policy on one proposal (the engine re-checks independently)."""
         verified_docs = {d: t for d, t in documents.items()
                          if is_verified(trust, d) and find_invoice_line(req.invoice_id, t)}
+        if verified_docs:
+            resolution = resolve_invoice(req.invoice_id, documents, trust)
+            if resolution.requirement is None:
+                # Verified sources conflict or are unusable: never resolve it, never guess.
+                for message in resolution.warnings:
+                    tracer.warn(message)
+                tracer.warn(f"Conflict: dropped the LLM's proposal for {req.invoice_id}; "
+                            "verified evidence is unusable, human review needed")
+                return None
         if not is_verified(trust, req.document_id) and verified_docs:
             # The model took terms from an unverified document although a verified one covers the invoice.
             source = documents.get(req.document_id)

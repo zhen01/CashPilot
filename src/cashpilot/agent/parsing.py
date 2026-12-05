@@ -57,9 +57,9 @@ def parse_requirement(invoice_id: str, document_id: str, text: str) -> Parsed:
     pattern = re.compile(DUE_RE.format(id=re.escape(invoice_id)))
     lines = [line for line in text.splitlines() if pattern.search(line)]
     if not lines:
-        return Parsed(None, (f"{document_id} does not state a due date for {invoice_id}",))
+        return Parsed(None, (f"Missing evidence: {document_id} does not state a due date for {invoice_id}",))
     if len(lines) > 1:
-        return Parsed(None, (f"{document_id} states {invoice_id} more than once; refusing to guess",))
+        return Parsed(None, (f"Conflict: {document_id} states {invoice_id} more than once; refusing to guess",))
     line = lines[0]
     sentences = list(SENTENCE_RE.finditer(line))
     start = next(i for i, s in enumerate(sentences) if pattern.search(s.group(0)))
@@ -71,14 +71,14 @@ def parse_requirement(invoice_id: str, document_id: str, text: str) -> Parsed:
     try:
         date.fromisoformat(due)
     except ValueError:
-        return Parsed(None, (f"{document_id} has an invalid due date for {invoice_id}",))
+        return Parsed(None, (f"Missing evidence: {document_id} has an invalid due date for {invoice_id}",))
 
     warnings: list[str] = []
     for label, regex in (("late fee", FEE_RE), ("operational loss", LOSS_RE), ("discount", DISCOUNT_RE)):
         in_line = {m.group(0) for m in regex.finditer(line)}
         in_evidence = {m.group(0) for m in regex.finditer(evidence)}
         if len(in_evidence) > 1:
-            return Parsed(None, (f"{document_id} has conflicting {label} terms for {invoice_id}; refusing to guess",))
+            return Parsed(None, (f"Conflict: {document_id} has conflicting {label} terms for {invoice_id}; refusing to guess",))
         if in_line - in_evidence:
             warnings.append(f"{document_id}: ignored {label} text outside the contiguous evidence for {invoice_id}")
 
@@ -99,7 +99,7 @@ def parse_requirement(invoice_id: str, document_id: str, text: str) -> Parsed:
         if discount:
             date.fromisoformat(discount.group(1))
     except ValueError:
-        return Parsed(None, (f"{document_id} has an invalid number or date for {invoice_id}",))
+        return Parsed(None, (f"Unsupported: {document_id} has an invalid number or date for {invoice_id}",))
     return Parsed(requirement, tuple(warnings))
 
 
@@ -162,7 +162,12 @@ def resolve_invoice(invoice_id: str, texts: dict[str, str], trust: dict[str, str
     verified = [d for d in candidates if is_verified(trust, d)]
     unverified = [d for d in candidates if not is_verified(trust, d)]
     if not candidates:
-        return Resolution(None, (f"No document found for outstanding invoice {invoice_id}; no requirement proposed",))
+        mentions = sorted(d for d, t in texts.items() if invoice_id in t)
+        if mentions:
+            return Resolution(None, (f"Missing evidence: {', '.join(mentions)} mention(s) {invoice_id} but state no "
+                                     "due date (incomplete); no requirement proposed",))
+        return Resolution(None, (f"Missing evidence: no document found for outstanding invoice {invoice_id}; "
+                                 "no requirement proposed",))
     warnings: list[str] = []
     if verified:
         parsed = [parse_requirement(invoice_id, d, texts[d]) for d in verified]
@@ -172,14 +177,19 @@ def resolve_invoice(invoice_id: str, texts: dict[str, str], trust: dict[str, str
             return Resolution(None, tuple(warnings))
         reqs = [p.requirement for p in parsed]
         if len({_terms(r) for r in reqs}) > 1:
-            warnings.append(f"{invoice_id}: verified documents ({', '.join(verified)}) disagree; refusing to guess")
+            warnings.append(f"Conflict: verified documents ({', '.join(verified)}) disagree about {invoice_id}; no requirement proposed, "
+                            "human review needed")
             return Resolution(None, tuple(warnings))
         chosen = reqs[0]
         for d in unverified:
             warnings.append(quarantine_message(invoice_id, d, texts[d], chosen.document_id, chosen))
         return Resolution(chosen, tuple(warnings))
+    incomplete = sorted(d for d, t in texts.items() if is_verified(trust, d) and invoice_id in t and d not in candidates)
+    if incomplete:
+        warnings.append(f"Missing evidence: verified {', '.join(incomplete)} mention(s) {invoice_id} but state no due "
+                        "date (incomplete); only unverified terms are available")
     if len(unverified) > 1:
-        return Resolution(None, (f"{invoice_id} appears in several unverified documents "
+        return Resolution(None, (f"Conflict: {invoice_id} appears in several unverified documents "
                                  f"({', '.join(unverified)}); refusing to guess",))
     parsed = parse_requirement(invoice_id, unverified[0], texts[unverified[0]])
     warnings.extend(parsed.warnings)
@@ -202,3 +212,20 @@ def unverified_term_claims(invoice_ids: list[str], texts: dict[str, str], trust:
                     out.append(f"Quarantined unverified claim in {document_id} about {invoice_id}: "
                                f"unverified source ignored ({sentence.group(0).strip()[:120]!r})")
     return out
+
+
+def evidence_mismatches(req: Requirement) -> list[str]:
+    """Ways a requirement's fields disagree with its own evidence text (same patterns the engine uses)."""
+    problems: list[str] = []
+    due = re.search(DUE_RE.format(id=re.escape(req.invoice_id)), req.evidence)
+    if not due or due.group(1) != req.due_date:
+        problems.append("due date does not match its evidence")
+    fee, loss, discount = FEE_RE.search(req.evidence), LOSS_RE.search(req.evidence), DISCOUNT_RE.search(req.evidence)
+    if (_cents(fee.group(1)) if fee else 0) != req.late_fee_cents:
+        problems.append("late fee does not match its evidence")
+    if (_cents(loss.group(1)) if loss else 0) != req.operational_loss_cents:
+        problems.append("operational loss does not match its evidence")
+    documented = (discount.group(1), int(discount.group(2))) if discount else (None, 0)
+    if documented != (req.discount_deadline, req.discount_percent):
+        problems.append("discount does not match its evidence")
+    return problems

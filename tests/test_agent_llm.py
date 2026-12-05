@@ -186,9 +186,9 @@ def test_missing_document_surfaces_warning_in_llm_mode(tmp_path):
     assert any("read_document failed" in w for w in result.warnings)
 
 
-def read_all_script(requirements):
+def read_all_script(requirements, extra=()):
     docs = ["cloud_contract.md", "equipment_contract.md", "logistics_contract.md", "marketing_contract.md",
-            "software_contract.md", "vendor_notice.md"]
+            "software_contract.md", "vendor_notice.md", *extra]
     return [reply(None, [tool_call("l", "list_documents", {})]),
             reply(None, [tool_call(f"r{i}", "read_document", {"document_id": d}) for i, d in enumerate(docs)]),
             final_json(requirements)]

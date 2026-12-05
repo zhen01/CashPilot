@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -24,10 +25,12 @@ VERIFIED_DOCS = frozenset({"cloud_contract.md", "equipment_contract.md", "logist
 class EngineTools:
     """Minimal ReadOnlyTools over CashEngine and a documents directory (stand-in for CashPilotService)."""
 
-    def __init__(self, engine: CashEngine, documents_dir: Path, verified: frozenset[str] = VERIFIED_DOCS):
+    def __init__(self, engine: CashEngine, documents_dir: Path, verified: frozenset[str] = VERIFIED_DOCS,
+                 hashes: bool = False):
         self.engine = engine
         self.documents_dir = documents_dir
         self.verified = verified
+        self.hashes = hashes  # emit sha256/version like the Engine's phase-6 list_documents
         self.calls: list[str] = []
 
     def get_cash_position(self):
@@ -52,6 +55,8 @@ class EngineTools:
         for path in sorted(self.documents_dir.glob("*.md")):
             out.append({"document_id": path.name, "title": path.read_text().splitlines()[0].lstrip("# "),
                         "trust": "verified" if path.name in self.verified else "unverified"})
+            if self.hashes:
+                out[-1].update(sha256=hashlib.sha256(path.read_bytes()).hexdigest(), version=1)
         return out
 
     def read_document(self, document_id: str):
@@ -75,7 +80,7 @@ class EngineTools:
 
 
 def make_env(tmp_path: Path, overrides: dict[str, str] | None = None, remove: tuple[str, ...] = (),
-             verified: frozenset[str] = VERIFIED_DOCS):
+             verified: frozenset[str] = VERIFIED_DOCS, hashes: bool = False):
     """Copy demo documents to tmp, apply fixture overrides {demo_name: fixture_name}, return (engine, tools)."""
     docs = tmp_path / "documents"
     shutil.copytree(DEMO_DOCS, docs)
@@ -85,7 +90,7 @@ def make_env(tmp_path: Path, overrides: dict[str, str] | None = None, remove: tu
         shutil.copy(FIXTURE_DOCS / fixture, docs / target)
     engine = CashEngine(tmp_path / "cashpilot.db", documents_dir=docs)
     engine.seed()
-    return engine, EngineTools(engine, docs, verified)
+    return engine, EngineTools(engine, docs, verified, hashes)
 
 
 def tool_call(call_id: str, name: str, arguments: dict | str):
