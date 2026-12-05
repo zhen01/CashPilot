@@ -720,3 +720,38 @@ def test_passport_links_payments_back_to_the_business_event_and_workflow(svc, wf
     transitions = [e["inputs"]["to"] for e in passport["recorded"]["workflow"]]
     assert transitions[:5] == ["investigating", "validating_evidence", "optimizing", "validating_policy", "awaiting_authorization"]
     assert transitions[-3:] == ["executing", "reconciling", "completed"]
+
+
+def test_back_to_back_events_leave_exactly_one_open_workflow(svc, wf):
+    open_states = ("received", "investigating", "validating_evidence", "optimizing", "validating_policy",
+                   "awaiting_authorization", "needs_review", "executing", "reconciling")
+    for i in range(4):
+        wf.submit_event("customer_payment_received", {"amount_cents": 100 + i, "reference": f"r{i}"})
+    wf.process_pending()
+    wf.submit_event("policy_changed", {"min_reserve_cents": 1_050_000})
+    wf.process_pending()
+    workflows = wf.list_workflows()
+    assert len(workflows) == 5
+    assert [w["state"] for w in workflows if w["state"] in open_states] == ["awaiting_authorization"]
+    assert [w["state"] for w in workflows].count("superseded") == 4
+    latest = workflows[-1]
+    assert all(w["superseded_by"] for w in workflows[:-1]) and workflows[-2]["superseded_by"] == latest["workflow_id"]
+
+
+def test_event_claiming_verified_trust_for_an_unknown_document_is_audited_with_the_trust_used(svc, wf):
+    claim = {"document_id": "pretender.md", "trust": "verified", "text": contract("CLOUD-001", "2026-12-30", fee=1)}
+    done = go(wf, "evidence_conflict_detected", claim)
+    assert done["status"] == "processed"
+    used = next(d["trust"] for d in svc.list_documents() if d["document_id"] == "pretender.md")
+    events = svc.audit_events()
+    received = next(e for e in events if e["event_type"] == "workflow_event_received")
+    added = next(e for e in events if e["event_type"] == "document_added")
+    assert received["inputs"]["payload"]["trust"] == "verified"  # what the event asked for
+    assert added["inputs"]["trust"] == added["outputs"]["trust"] == used  # what the service actually applied
+    assert received["seq"] < added["seq"]
+    # an event that does not ask for trust gets (and is audited with) 'unverified'
+    plain = go(wf, "evidence_conflict_detected", {"document_id": "plain.md", "text": contract("CLOUD-001", "2026-12-31", fee=1)})
+    assert plain["status"] == "processed"
+    added = [e for e in svc.audit_events() if e["event_type"] == "document_added"][-1]
+    assert added["inputs"]["trust"] == "unverified" and next(
+        d["trust"] for d in svc.list_documents() if d["document_id"] == "plain.md") == "unverified"
