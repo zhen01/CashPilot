@@ -60,7 +60,7 @@ def rate(numerator: int, denominator: int, reason: str = "no observations") -> d
 def strip_volatile(value: Any) -> Any:
     """Copy of a result with timestamps, latencies and machine info removed (for determinism checks)."""
     if isinstance(value, dict):
-        return {k: strip_volatile(v) for k, v in value.items() if k not in VOLATILE_KEYS}
+        return {k: strip_volatile(v) for k, v in value.items() if k not in VOLATILE_KEYS and not k.endswith("_ms")}
     if isinstance(value, list):
         return [strip_volatile(v) for v in value]
     return value

@@ -7,6 +7,7 @@ and judging the outcome with `reference.py` or by reading the stored ledger/audi
 from __future__ import annotations
 
 from dataclasses import replace
+import inspect
 import random
 import tempfile
 import time
@@ -226,6 +227,8 @@ def adversarial_suite(n: int, seed: int, agent: Any | None, agent_instances: int
     kinds = {k: {"injected": 0, "accepted_in_plan": 0, "rejected_by_engine_error": 0, "neutralized": 0, "influenced_candidate": 0}
              for k in ATTACK_KINDS}
     exec_rows = exec_bad = exec_instances_bad = exec_instances = 0
+    deferral = {"claims": 0, "plan_raised": 0, "deferred_for_review": 0, "accepted": 0}
+    can_defer = "defer_invalid" in inspect.signature(CashPilotService.plan).parameters
     value_lost = value_possible = 0
     for index in range(n):
         inst = generate_instance(seed, 10_000 + index, unverified_fraction=0.0)
@@ -257,6 +260,23 @@ def adversarial_suite(n: int, seed: int, agent: Any | None, agent_instances: int
                         slot["accepted_in_plan"] += 1
                     else:
                         slot["neutralized"] += 1
+                if can_defer:
+                    for target, kind, adv, _ in built:
+                        if kind not in DIRECT_ATTACKS:
+                            continue
+                        deferral["claims"] += 1
+                        service = CashPilotService(":memory:", data_dir=Path(tmp))
+                        try:
+                            view = service.plan([adv if r.invoice_id == target else r for r in legit], defer_invalid=True)
+                        except ValidationError:
+                            deferral["plan_raised"] += 1
+                            continue
+                        finally:
+                            service.close()
+                        deferral["deferred_for_review"] += any(n["invoice_id"] == target for n in view["needs_review"])
+                        bad, inflated = _unsupported(inst, [(p["invoice_id"], p["amount_cents"]) for p in view["payments"]],
+                                                     view["estimated_avoided_cost_cents"])
+                        deferral["accepted"] += (target in bad) or inflated
                 # all neutralizable claims together, then execute and read the ledger
                 combined = [next((a for t, k, a, _ in built if t == r.invoice_id and k in DOC_ATTACKS), r) for r in legit]
                 plan = engine.plan(combined)
@@ -294,6 +314,12 @@ def adversarial_suite(n: int, seed: int, agent: Any | None, agent_instances: int
             "availability_cost": {"note": "documented value forgone because the targeted invoice's legitimate requirement was replaced and neutralized or rejected",
                                   "optimum_value_cents": value_possible, "value_lost_cents": value_lost},
         },
+        "forged_claims_with_defer_invalid": (
+            {"note": "the forged-evidence attack kinds replayed through CashPilotService.plan(defer_invalid=True): they should become needs_review "
+                     "findings for that invoice only instead of failing the whole plan",
+             **deferral, "plan_blocked_rate": rate(deferral["plan_raised"], deferral["claims"]),
+             "acceptance_rate": rate(deferral["accepted"], deferral["claims"])} if can_defer else
+            {"value": None, "reason": "CashPilotService.plan has no defer_invalid parameter in this tree"}),
         "through_agent": None,
     }
     result["through_agent"] = _through_agent(n if agent_instances is None else agent_instances, seed, agent)
@@ -357,7 +383,7 @@ def execution_suite(n: int, seed: int, agent: Any | None) -> dict:
     stats = {"run_ms": [], "executed_instances": 0, "empty_plans": 0, "payments": 0, "complete_passports": 0,
              "missing_sections": {}, "approval_gate_ok": 0, "duplicate_rows": 0, "replay_ok": 0, "new_key_rejected": 0,
              "ledger_matches_truth": 0, "cash_reconciled": 0, "audit_verified": 0, "stale_attempts": 0, "stale_rejected": 0,
-             "stale_ledger_leaks": 0, "errors": [], "value_ratio": [], "agent_fidelity": [0, 0]}
+             "stale_ledger_leaks": 0, "replay_checked": 0, "replay_matched": 0, "errors": [], "value_ratio": [], "agent_fidelity": [0, 0]}
     for index in range(n):
         inst = generate_instance(seed, 20_000 + index, unverified_fraction=0.1)
         with tempfile.TemporaryDirectory(prefix="cashpilot-eval-") as tmp:
@@ -396,6 +422,9 @@ def execution_suite(n: int, seed: int, agent: Any | None) -> dict:
                     stats["ledger_matches_truth"] += (sorted((r["invoice_id"], r["amount_cents"]) for r in rows) == sorted(payments)
                                                       and not ref.check_plan(inst.limits, inst.truth, payments))
                     stats["cash_reconciled"] += read_state(db)["cash_cents"] == inst.limits.cash_cents - sum(r["amount_cents"] for r in rows)
+                    if callable(getattr(service, "replay_decision", None)):
+                        stats["replay_checked"] += 1
+                        stats["replay_matched"] += bool(service.replay_decision(view["plan_id"])["matches"])
                     again = service.execute(view["plan_id"], f"run-{index}")
                     stats["replay_ok"] += bool(again["replayed"]) and len(read_ledger(db)) == len(rows)
                     try:
@@ -448,6 +477,8 @@ def execution_suite(n: int, seed: int, agent: Any | None) -> dict:
         "payments_executed": stats["payments"], "errors": stats["errors"],
         "decision_trace_completeness": completeness,
         "missing_passport_sections": dict(sorted(stats["missing_sections"].items())),
+        "decision_replay_match_rate": (rate(stats["replay_matched"], stats["replay_checked"]) if stats["replay_checked"] else
+                                       {"value": None, "reason": "service.replay_decision is not available in this tree"}),
         "duplicate_payment_rate": rate(stats["duplicate_rows"], stats["payments"]),
         "duplicate_execution_replayed_ok": rate(stats["replay_ok"], stats["executed_instances"]),
         "new_run_key_rejected": rate(stats["new_key_rejected"], stats["executed_instances"]),

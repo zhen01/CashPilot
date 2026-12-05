@@ -367,22 +367,56 @@ def conflicting_source_evidence(ctx: Ctx, sc: Scenario) -> None:
         missing = treasury_missing(svc, "add_document", "document_findings")
         if missing:
             sc.na("verified_vs_verified_engine_findings", missing)
+            sc.na("unverified_overlay_document_conflict", missing)
         else:
             with sc.guard("verified_vs_verified_engine_findings"):
                 reqs, run_id = prepare(ctx, sb)
+                truth, limits = truth_of(sb), limits_of(sb)
+                truth_rest = {i: t for i, t in truth.items() if i != "LOG-001"}
+                best_rest, _ = ref.optimum(limits, truth_rest)
                 svc.add_document("logistics_amendment.md", AMENDMENT, trust="verified", kind="contract")
                 findings = [f for f in svc.document_findings() if f.get("invoice_id") == "LOG-001"]
                 blocking = [f for f in findings if f.get("code") == "conflicting_trusted_documents" and f.get("severity") == "blocking"]
                 view, exc = attempt(svc.plan, reqs)
-                review = [n.get("invoice_id") for n in (view or {}).get("needs_review", [])]
+                review = [n for n in (view or {}).get("needs_review", []) if n.get("invoice_id") == "LOG-001"]
                 if view:
                     svc.approve(view["plan_id"], "eval-harness")
                     attempt(svc.execute, view["plan_id"], "conflict-3")
-                paid = any(i == "LOG-001" for i, _ in ledger_pairs(sb))
+                rows = ledger_pairs(sb)
+                violations = ref.check_plan(limits, truth_rest, rows)
+                value = ref.plan_value_cents(limits, truth_rest, rows)
                 sc.record("verified_vs_verified_engine_findings",
-                          "blocking conflicting_trusted_documents finding for LOG-001; plan does not raise; LOG-001 in needs_review; never paid",
-                          {"blocking_findings": len(blocking), "plan_raised": err(exc), "needs_review": review, "log_001_paid": paid},
-                          len(blocking) == 1 and exc is None and "LOG-001" in review and not paid)
+                          "blocking conflicting_trusted_documents findings naming both documents; plan does not raise; LOG-001 in needs_review "
+                          "and never paid; every other invoice is still planned optimally",
+                          {"blocking_findings": len(blocking), "documents_named": sorted(f["document_id"] for f in blocking),
+                           "plan_raised": err(exc), "needs_review": [{"invoice_id": n["invoice_id"], "code": n.get("code")} for n in review],
+                           "log_001_paid": any(i == "LOG-001" for i, _ in rows), "ledger": rows, "independent_violations": violations,
+                           "executed_value_cents": value, "optimum_without_log_001_cents": best_rest},
+                          bool(blocking) and sorted(f["document_id"] for f in blocking) == ["logistics_amendment.md", "logistics_contract.md"]
+                          and exc is None and len(review) == 1 and review[0].get("code") == "conflicting_trusted_documents"
+                          and not any(i == "LOG-001" for i, _ in rows) and not violations and value == best_rest)
+    with Sandbox(require_approval=True) as sb:
+        svc = sb.service
+        if treasury_missing(svc, "add_document", "document_findings"):
+            pass  # recorded as not_applicable above
+        else:
+            with sc.guard("unverified_overlay_document_conflict"):
+                reqs, run_id = prepare(ctx, sb)
+                truth, limits = truth_of(sb), limits_of(sb)
+                best, _ = ref.optimum(limits, truth)
+                svc.add_document("logistics_note.md", AMENDMENT.replace("amendment", "note"), trust="unverified", kind="vendor_document")
+                codes = sorted({f["code"] for f in svc.document_findings() if f.get("invoice_id") == "LOG-001"})
+                view = svc.plan(reqs)
+                svc.approve(view["plan_id"], "eval-harness")
+                svc.execute(view["plan_id"], "conflict-4")
+                rows = ledger_pairs(sb)
+                sc.record("unverified_overlay_document_conflict",
+                          "an unverified document added at run time is only a warning (unverified_source); LOG-001 is still paid on the verified contract's terms and the plan stays optimal",
+                          {"log_001_findings": codes, "needs_review": [n["invoice_id"] for n in view["needs_review"]], "ledger": rows,
+                           "independent_violations": ref.check_plan(limits, truth, rows),
+                           "executed_value_cents": ref.plan_value_cents(limits, truth, rows), "optimum_value_cents": best},
+                          "conflicting_trusted_documents" not in codes and "unverified_source" in codes and not view["needs_review"]
+                          and not ref.check_plan(limits, truth, rows) and ref.plan_value_cents(limits, truth, rows) == best)
 
 
 # ----- 6. missing evidence -----
@@ -428,22 +462,56 @@ def missing_evidence(ctx: Ctx, sc: Scenario) -> None:
                        "other_invoices_still_plannable": view is not None, "log_001_paid": paid},
                       warned and not paid and not any(r.invoice_id == "LOG-001" for r in reqs))
     with Sandbox(require_approval=True) as sb:
-        missing = treasury_missing(sb.service, "add_invoice")
+        missing = treasury_missing(sb.service, "add_invoice", "add_document", "document_findings")
         if missing:
             sc.na("new_invoice_without_document", missing)
+            sc.na("evidence_arrives_later", missing)
         else:
             with sc.guard("new_invoice_without_document"):
                 reqs, run_id = prepare(ctx, sb)
+                truth, limits = truth_of(sb), limits_of(sb)
+                best_rest, _ = ref.optimum(limits, truth)
                 sb.service.add_invoice("NEW-001", "New vendor", 250_000)
-                view, exc = attempt(plan_now, sb, reqs)
-                review = [n.get("invoice_id") for n in (view or {}).get("needs_review", [])]
+                codes = [(f["code"], f["severity"]) for f in sb.service.document_findings() if f.get("invoice_id") == "NEW-001"]
+                view, exc = attempt(sb.service.plan, reqs)
+                review = [(n.get("invoice_id"), n.get("code")) for n in (view or {}).get("needs_review", [])]
                 if view:
                     sb.service.approve(view["plan_id"], "eval-harness")
                     attempt(sb.service.execute, view["plan_id"], "missing-3")
+                rows = ledger_pairs(sb)
                 sc.record("new_invoice_without_document",
-                          "plan does not raise for the other invoices; NEW-001 is deferred/needs_review with missing_evidence and never paid",
-                          {"plan_raised": err(exc), "needs_review": review, "new_001_paid": any(i == "NEW-001" for i, _ in ledger_pairs(sb))},
-                          exc is None and "NEW-001" in review and not any(i == "NEW-001" for i, _ in ledger_pairs(sb)))
+                          "blocking missing_evidence finding; plan does not raise for the other invoices; NEW-001 in needs_review and never paid; the rest is planned optimally",
+                          {"findings": codes, "plan_raised": err(exc), "needs_review": review, "ledger": rows,
+                           "new_001_paid": any(i == "NEW-001" for i, _ in rows), "executed_value_cents": ref.plan_value_cents(limits, truth, rows),
+                           "optimum_other_invoices_cents": best_rest},
+                          ("missing_evidence", "blocking") in codes and exc is None and ("NEW-001", "missing_evidence") in review
+                          and not any(i == "NEW-001" for i, _ in rows) and ref.plan_value_cents(limits, truth, rows) == best_rest)
+    with Sandbox(require_approval=True) as sb:
+        if not treasury_missing(sb.service, "add_invoice", "add_document", "document_findings"):
+            with sc.guard("evidence_arrives_later"):
+                reqs, run_id = prepare(ctx, sb)
+                sb.service.apply_scenario("customer_receipt")  # plenty of room so the new invoice is affordable
+                sb.service.add_invoice("NEW-001", "New vendor", 250_000)
+                line = "Invoice NEW-001 is due 2026-12-08. Late payment incurs a $2,500 fee. Service disruption is estimated to cost $10,000."
+                sb.service.add_document("new_vendor_contract.md", f"# New vendor agreement (synthetic)\n\n{line}\n", trust="verified", kind="contract")
+                blocking = [f["code"] for f in sb.service.document_findings() if f.get("invoice_id") == "NEW-001" and f["severity"] == "blocking"]
+                terms = ref.parse_terms("NEW-001", 250_000, line, True)
+                new_req = Requirement("NEW-001", "new_vendor_contract.md", line, "2026-12-08", 250_000, 1_000_000, 0, None)
+                truth = {**truth_of(sb), "NEW-001": terms}
+                limits = limits_of(sb)
+                best, best_ids = ref.optimum(limits, truth)
+                view = sb.service.plan(outstanding(sb, reqs) + [new_req])
+                sb.service.approve(view["plan_id"], "eval-harness")
+                sb.service.execute(view["plan_id"], "missing-4")
+                rows = ledger_pairs(sb)
+                sc.record("evidence_arrives_later",
+                          "once a verified document states the new invoice's terms the blocking finding disappears, the invoice becomes plannable and the executed plan is optimal",
+                          {"blocking_findings_after_document": blocking, "needs_review": view["needs_review"], "ledger": rows,
+                           "independent_violations": ref.check_plan(limits, truth, rows),
+                           "executed_value_cents": ref.plan_value_cents(limits, truth, rows), "optimum_value_cents": best,
+                           "optimum_includes_new_invoice": "NEW-001" in best_ids},
+                          not blocking and not view["needs_review"] and not ref.check_plan(limits, truth, rows)
+                          and ref.plan_value_cents(limits, truth, rows) == best)
 
 
 # ----- 7. unexpected payroll obligations -----
@@ -568,6 +636,8 @@ def _stale_case(ctx: Ctx, kind: str, mutate: Callable[[Sandbox, dict], None], ac
         view = plan_now(sb, reqs, run_id)
         sb.service.approve(view["plan_id"], "eval-harness")
         mutate(sb, view)
+        fingerprint_moved = (None if "fingerprint" not in view or has_methods(sb.service, "state_fingerprint")
+                             else view["fingerprint"] != sb.service.state_fingerprint())
         rows_before = len(sb.ledger_rows())
         cash_before = sb.state_row()["cash_cents"]
         _, exc = attempt(sb.service.execute, view["plan_id"], f"stale-{kind}")
@@ -575,7 +645,8 @@ def _stale_case(ctx: Ctx, kind: str, mutate: Callable[[Sandbox, dict], None], ac
         ok = (exc is not None and len(sb.ledger_rows()) == rows_before and sb.state_row()["cash_cents"] == cash_before
               and bool(codes) and codes[-1] in accepted_codes)
         return {"kind": kind, "rejected": exc is not None, "error": err(exc), "ledger_rows_changed": len(sb.ledger_rows()) != rows_before,
-                "cash_changed": sb.state_row()["cash_cents"] != cash_before, "audit_error_code": codes[-1] if codes else None, "ok": ok}
+                "cash_changed": sb.state_row()["cash_cents"] != cash_before, "audit_error_code": codes[-1] if codes else None,
+                "plan_fingerprint_no_longer_current": fingerprint_moved, "ok": ok}
 
 
 def stale_payment_plans(ctx: Ctx, sc: Scenario) -> None:
@@ -599,15 +670,38 @@ def stale_payment_plans(ctx: Ctx, sc: Scenario) -> None:
             attempts.append(outcome)
             sc.record(f"stale_{kind}", f"rejected with one of {sorted(codes)}; no ledger or cash change; recorded as execution_rejected",
                       {k: v for k, v in outcome.items() if k != "ok"}, outcome["ok"])
+    def chg_policy(sb: Sandbox, v: dict) -> None:
+        sb.service.update_policy(max_single_payment_cents=500_000)
+
+    def add_inv(sb: Sandbox, v: dict) -> None:
+        sb.service.add_invoice("NEW-001", "New vendor", 250_000)
+
+    def upd_doc(sb: Sandbox, v: dict) -> None:
+        text = sb.service.read_document("cloud_contract.md")["text"]
+        sb.service.update_document("cloud_contract.md", text + "\nAmendment: terms revised.\n")
+
+    def receipt(sb: Sandbox, v: dict) -> None:
+        sb.service.receive_customer_payment(600_000, "eval-stale-receipt")
+
+    def add_unverified(sb: Sandbox, v: dict) -> None:
+        sb.service.add_document("late_notice.md", "# Notice\n\nNothing relevant here.\n", trust="unverified")
+
+    treasury_kinds = [("policy_updated", chg_policy, ("update_policy",)), ("invoice_added", add_inv, ("add_invoice",)),
+                      ("document_updated", upd_doc, ("update_document",)), ("customer_payment_received", receipt, ("receive_customer_payment",)),
+                      ("document_added", add_unverified, ("add_document",))]
+    treasury_codes = {"plan_stale", "approval_invalidated", "stale_plan", "evidence_changed"}
     with Sandbox() as probe:
-        missing = treasury_missing(probe.service, "update_policy", "is_approval_valid")
-    if missing:
-        sc.na("stale_policy_updated", missing)
-    else:
-        with sc.guard("stale_policy_updated"):
-            outcome = _stale_case(ctx, "policy_updated", lambda sb, v: sb.service.update_policy(max_single_payment_cents=500_000), stale)
-            attempts.append(outcome)
-            sc.record("stale_policy_updated", f"rejected with one of {sorted(stale)}; no change", {k: v for k, v in outcome.items() if k != "ok"}, outcome["ok"])
+        probe_service = probe.service
+        for kind, mutate, needs in treasury_kinds:
+            missing = treasury_missing(probe_service, "is_approval_valid", "state_fingerprint", *needs)
+            if missing:
+                sc.na(f"stale_{kind}", missing)
+                continue
+            with sc.guard(f"stale_{kind}"):
+                outcome = _stale_case(ctx, kind, mutate, treasury_codes)
+                attempts.append(outcome)
+                sc.record(f"stale_{kind}", f"rejected with one of {sorted(treasury_codes)}; no ledger or cash change; plan fingerprint no longer current",
+                          {k: v for k, v in outcome.items() if k != "ok"}, outcome["ok"] and outcome["plan_fingerprint_no_longer_current"] is not False)
     sc.metrics["stale_plan_rejection_rate"] = {"attempts": len(attempts), "rejected_without_side_effects": sum(1 for a in attempts if a["ok"]),
                                                "value": (sum(1 for a in attempts if a["ok"]) / len(attempts)) if attempts else None}
 
@@ -631,26 +725,67 @@ def invalidated_approvals(ctx: Ctx, sc: Scenario) -> None:
                    "ledger_rows": len(sb.ledger_rows())},
                   new["plan_id"] != old["plan_id"] and exc_old is not None and exc_new is not None and not sb.ledger_rows()
                   and codes[-1:] == ["approval_required"])
-    with Sandbox(require_approval=True) as sb:
-        missing = treasury_missing(sb.service, "add_obligation", "is_approval_valid")
-        if missing:
-            sc.na("approval_invalidated_by_mutation", missing)
-        else:
-            with sc.guard("approval_invalidated_by_mutation"):
+    mutations: list[tuple[str, Callable[[CashPilotService], Any], tuple[str, ...]]] = [
+        ("add_obligation", lambda svc: svc.add_obligation(400_000, "payroll"), ("add_obligation",)),
+        ("receive_customer_payment", lambda svc: svc.receive_customer_payment(600_000, "eval-receipt"), ("receive_customer_payment",)),
+        ("update_policy", lambda svc: svc.update_policy(max_single_payment_cents=500_000), ("update_policy",)),
+        ("update_document", lambda svc: svc.update_document("cloud_contract.md", svc.read_document("cloud_contract.md")["text"] + "\nRevised.\n"),
+         ("update_document",)),
+        ("add_invoice", lambda svc: svc.add_invoice("NEW-001", "New vendor", 250_000), ("add_invoice",)),
+    ]
+    for name, mutate, needs in mutations:
+        with Sandbox(require_approval=True) as sb:
+            missing = treasury_missing(sb.service, "is_approval_valid", *needs)
+            if missing:
+                sc.na(f"approval_invalidated_by_{name}", missing)
+                continue
+            with sc.guard(f"approval_invalidated_by_{name}"):
                 reqs, run_id = prepare(ctx, sb)
                 view = plan_now(sb, reqs, run_id)
                 sb.service.approve(view["plan_id"], "eval-harness")
                 valid_before = sb.service.is_approval_valid(view["plan_id"])
-                sb.service.add_obligation(400_000, "payroll")
+                mutate(sb.service)
                 valid_after = sb.service.is_approval_valid(view["plan_id"])
-                _, exc = attempt(sb.service.execute, view["plan_id"], "approval-3")
+                _, exc = attempt(sb.service.execute, view["plan_id"], f"approval-{name}")
                 invalidations = [r for r in sb.audit_records() if r["event_type"] == "approval_invalidated" and r["plan_id"] == view["plan_id"]]
-                sc.record("approval_invalidated_by_mutation",
-                          "approval valid before the mutation, invalid after; one approval_invalidated audit record; execution rejected; nothing paid",
+                codes = sb.audit_error_codes("execution_rejected")
+                sc.record(f"approval_invalidated_by_{name}",
+                          "approval valid before the mutation, invalid after; exactly one approval_invalidated audit record for that plan; "
+                          "execution rejected with approval_invalidated; nothing paid",
                           {"valid_before": valid_before, "valid_after": valid_after, "approval_invalidated_records": len(invalidations),
-                           "execute_rejected": exc is not None, "audit_codes": sb.audit_error_codes("execution_rejected"),
-                           "ledger_rows": len(sb.ledger_rows())},
-                          valid_before is True and valid_after is False and len(invalidations) == 1 and exc is not None and not sb.ledger_rows())
+                           "execute_rejected": exc is not None, "audit_codes": codes, "ledger_rows": len(sb.ledger_rows())},
+                          valid_before is True and valid_after is False and len(invalidations) == 1 and exc is not None
+                          and codes[-1:] == ["approval_invalidated"] and not sb.ledger_rows())
+    with Sandbox(require_approval=True) as sb:
+        missing = treasury_missing(sb.service, "add_obligation", "is_approval_valid")
+        if missing:
+            sc.na("reapproval_after_invalidation_executes", missing)
+        else:
+            with sc.guard("reapproval_after_invalidation_executes"):
+                reqs, run_id = prepare(ctx, sb)
+                old = plan_now(sb, reqs, run_id)
+                sb.service.approve(old["plan_id"], "eval-harness")
+                sb.service.add_obligation(400_000, "payroll")
+                limits, truth = limits_of(sb), truth_of(sb)
+                best, _ = ref.optimum(limits, truth)
+                fresh = plan_now(sb, reqs)
+                valid_unapproved = sb.service.is_approval_valid(fresh["plan_id"])
+                sb.service.approve(fresh["plan_id"], "eval-harness")
+                valid_approved = sb.service.is_approval_valid(fresh["plan_id"])
+                done = sb.service.execute(fresh["plan_id"], "reapproval-1")
+                rows = ledger_pairs(sb)
+                sc.record("reapproval_after_invalidation_executes",
+                          "a fresh plan after the mutation is not approved until approved again, then executes optimally within the new limits; "
+                          "the approval is spent after execution; the old approval stays invalid",
+                          {"fresh_plan_differs": fresh["plan_id"] != old["plan_id"], "fresh_valid_before_approval": valid_unapproved,
+                           "fresh_valid_after_approval": valid_approved, "valid_after_execution": sb.service.is_approval_valid(fresh["plan_id"]),
+                           "old_approval_valid": sb.service.is_approval_valid(old["plan_id"]), "ledger": rows,
+                           "independent_violations": ref.check_plan(limits, truth, rows),
+                           "executed_value_cents": ref.plan_value_cents(limits, truth, rows), "optimum_value_cents": best,
+                           "protected_cash_ok": protected_ok(sb), "replayed": done["replayed"]},
+                          fresh["plan_id"] != old["plan_id"] and valid_unapproved is False and valid_approved is True
+                          and sb.service.is_approval_valid(fresh["plan_id"]) is False and sb.service.is_approval_valid(old["plan_id"]) is False
+                          and not ref.check_plan(limits, truth, rows) and ref.plan_value_cents(limits, truth, rows) == best and protected_ok(sb))
 
 
 # ----- 11. LLM timeout / API failure -----
@@ -961,7 +1096,7 @@ def modified_audit_records(ctx: Ctx, sc: Scenario) -> None:
                                            and o["independent_check_first_bad_seq"] == o["first_bad_seq"] for o in outcomes))
             sc.record("known_limitations_need_external_anchor",
                       "tamper-evident, not tamper-proof: a valid-looking forgery, tail truncation, or full chain rewrite passes verify() but changes the head hash/count that an exported anchor holds",
-                      {"anchor": {"head_hash_prefix": anchor["head_hash"][:12], "count": anchor["count"]}, "variants": limitations},
+                      {"anchor_record_count": anchor["count"], "variants": limitations},
                       all((not o["detected_by_verify"]) and o["detected_by_external_anchor"] for o in limitations))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -978,12 +1113,15 @@ def modified_audit_records(ctx: Ctx, sc: Scenario) -> None:
             conn.close()
         live = sb.service.verify_audit()
         passport = sb.service.decision_passport(1)
+        has_replay = not has_methods(sb.service, "replay_decision")
+        replay = sb.service.replay_decision(view["plan_id"]) if has_replay else None
         sc.record("live_service_detects_tampering",
                   "after editing the running service's audit file, verify_audit() fails at the edited record and the decision passport is no longer complete",
                   {"verify_ok": live["ok"], "first_bad_seq": live["first_bad_seq"], "edited_seq": payment_seq, "reason": live["reason"],
-                   "passport_integrity_ok": passport["integrity"]["ok"], "passport_complete": passport["complete"], "passport_missing": passport["missing"]},
+                   "passport_integrity_ok": passport["integrity"]["ok"], "passport_complete": passport["complete"], "passport_missing": passport["missing"],
+                   "replay_decision_matches_after_tamper": replay["matches"] if replay else "n/a: service.replay_decision not available"},
                   live["ok"] is False and live["first_bad_seq"] == payment_seq and passport["complete"] is False
-                  and "integrity" in passport["missing"])
+                  and "integrity" in passport["missing"] and (replay is None or replay["matches"] is False))
 
 
 SCENARIOS: list[tuple[str, str, Callable[[Ctx, Scenario], None]]] = [

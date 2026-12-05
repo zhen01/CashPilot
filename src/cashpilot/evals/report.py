@@ -38,9 +38,10 @@ def format_report(result: dict) -> str:
                    f"{s['plan_latency_ms']['p50']:>13}{s['plan_latency_ms']['p95']:>9}")
     for b, c in cmp_["cashpilot_vs_baseline"].items():
         pct = "n/a" if c["total_improvement_pct"] is None else f"{c['total_improvement_pct']:+.2f}%"
+        ci = c["mean_difference_95ci_cents_bootstrap"]
         out.append(f"  cashpilot vs {b}: {pct} total ({_usd(c['total_improvement_cents'])}); win/tie/loss {c['wins']}/{c['ties']}/{c['losses']}; "
-                   f"mean diff {_usd(c['mean_difference_cents'])} per instance, bootstrap 95% CI "
-                   f"[{_usd(c['mean_difference_95ci_cents_bootstrap'][0])}, {_usd(c['mean_difference_95ci_cents_bootstrap'][1])}]")
+                   f"mean diff {_usd(c['mean_difference_cents'])} per instance"
+                   + (f", bootstrap 95% CI [{_usd(ci[0])}, {_usd(ci[1])}]" if ci else ""))
     m = cmp_["milp_vs_exhaustive_optimum"]
     out.append(f"  MILP below exhaustive optimum in {m['instances_below_optimum']} instance(s); candidate disagreements with independent terms: "
                f"{cmp_['candidate_cross_check']['disagreements_with_independent_terms']}/{cmp_['candidate_cross_check']['candidates']}")
@@ -49,12 +50,16 @@ def format_report(result: dict) -> str:
                 f"unsupported_claim_acceptance_rate = {_pct(adv['unsupported_claim_acceptance_rate'])}",
             f"  rejected by engine error: {adv['claims_rejected_by_engine_error']}, neutralized: {adv['claims_neutralized']}; "
             f"executed unsupported ledger rows: {adv['executed']['ledger_rows_unsupported']}/{adv['executed']['ledger_rows']}"]
+    deferral = suites["adversarial_injection"]["forged_claims_with_defer_invalid"]
+    out.append("  forged-evidence claims with plan(defer_invalid=True): " + (
+        f"plan blocked {_pct(deferral['plan_blocked_rate'])}, accepted {_pct(deferral['acceptance_rate'])}, deferred for review {deferral['deferred_for_review']}"
+        if "claims" in deferral else f"n/a ({deferral['reason']})"))
     agent_part = suites["adversarial_injection"]["through_agent"]
     out.append("  through agent: " + (f"acceptance {_pct(agent_part['unsupported_claim_acceptance_rate'])}, blocked plans {agent_part['plans_blocked_by_engine_error']}"
                                      if agent_part["status"] == "measured" else f"n/a ({agent_part['reason']})"))
     ex = suites["execution"]
     out += ["", f"Audited execution ({ex['instances']} instances, {ex['payments_executed']} payments):",
-            f"  decision_trace_completeness: {_pct(ex['decision_trace_completeness'])}",
+            f"  decision_trace_completeness: {_pct(ex['decision_trace_completeness'])}; decision replay matches: {_pct(ex['decision_replay_match_rate'])}",
             f"  duplicate_payment_rate: {_pct(ex['duplicate_payment_rate'])}; stale_plan_rejection_rate: {_pct(ex['stale_plan_rejection_rate'])}",
             f"  ledger matches independent truth: {_pct(ex['ledger_matches_independent_truth'])}; audit chain verified: {_pct(ex['audit_chain_verified'])}",
             f"  run latency ms p50/p95: {ex['run_latency_ms']['p50']}/{ex['run_latency_ms']['p95']} ({ex['run_latency_scope']}; wall-clock on this machine)",

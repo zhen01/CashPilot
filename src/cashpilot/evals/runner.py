@@ -68,6 +68,7 @@ def _aggregate(mode: str, scenarios: list[dict], strategy: dict, adversarial: di
             "through_agent": agent_part.get("unsupported_claim_acceptance_rate") if agent_part.get("status") == "measured"
             else {"value": None, "reason": agent_part.get("reason")}},
         "decision_trace_completeness": execution["decision_trace_completeness"],
+        "decision_replay_match_rate": execution["decision_replay_match_rate"],
         "duplicate_payment_rate": execution["duplicate_payment_rate"],
         "stale_plan_rejection_rate": {"execution_suite": execution["stale_plan_rejection_rate"], "scenario": stale_scenario},
         "tamper_detection_rate": tamper if tamper else {"value": None, "reason": "scenario did not complete"},
@@ -113,13 +114,18 @@ def _limitations(mode: str, scenarios: list[dict], execution: dict, adversarial:
 
 def run_evaluation(mode: str, *, api_key: str | None = None, model: str | None = None, out_dir: str | Path = "eval_results",
                    seed: int = 20260101, instances: int = DEFAULT_INSTANCES, adversarial_instances: int = DEFAULT_ADVERSARIAL,
-                   execution_instances: int | None = None, agent_instances: int | None = None, write: bool = True) -> dict:
+                   execution_instances: int | None = None, agent_instances: int | None = None, write: bool = True,
+                   scenario_ids: list[str] | None = None) -> dict:
     """Run the evaluation and (unless skipped) write `<out_dir>/<mode>.json`.
 
     `live` needs `api_key`; without one it returns `{"status": "skipped", "reason": "no API key"}` and writes nothing.
+    `scenario_ids` restricts the scenario list (default: all thirteen); unknown ids raise ValueError.
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
+    known = [sid for sid, _, _ in SCENARIOS]
+    if scenario_ids is not None and set(scenario_ids) - set(known):
+        raise ValueError(f"unknown scenario ids: {sorted(set(scenario_ids) - set(known))}; known: {known}")
     key = api_key.strip() if isinstance(api_key, str) else ""
     agent: Any | None = None
     if mode == "live":
@@ -134,7 +140,7 @@ def run_evaluation(mode: str, *, api_key: str | None = None, model: str | None =
         agent_instances = LIVE_AGENT_INSTANCES
     USAGE.reset()
     ctx = Ctx(mode, agent, seed)
-    scenarios = [run_scenario(ctx, sid, title, fn) for sid, title, fn in SCENARIOS]
+    scenarios = [run_scenario(ctx, sid, title, fn) for sid, title, fn in SCENARIOS if scenario_ids is None or sid in scenario_ids]
     strategy = strategy_suite(instances, seed)
     adversarial = adversarial_suite(adversarial_instances, seed, agent, agent_instances)
     execution = execution_suite(execution_instances, seed, agent)
@@ -145,6 +151,7 @@ def run_evaluation(mode: str, *, api_key: str | None = None, model: str | None =
         **git_info(), "python": python_info(), "platform": platform.platform(), "seed": seed,
         "parameters": {"strategy_instances": instances, "adversarial_instances": adversarial_instances,
                        "execution_instances": execution_instances, "agent_instances": agent_instances,
+                       "scenario_ids": scenario_ids if scenario_ids is not None else "all",
                        "model": model_name, "llm_requested": mode == "live",
                        "agent": None if agent is None else type(agent).__name__},
         "methodology": METHODOLOGY,
