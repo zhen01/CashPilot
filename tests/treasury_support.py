@@ -1,14 +1,12 @@
-"""Test-only shims for the Phase 6 backends that are not in this tree yet.
+"""Test-only shims for the Phase 6 backends that are not in this tree yet (Workflow and Evals).
 
-* ``TreasuryShimService`` subclasses the REAL ``CashPilotService`` (real planner, executor, audit store, passports) and adds
-  the ``Treasury`` methods from AGENTS.md.
-* ``WorkflowEngine`` is a minimal but faithful in-memory implementation of the ``Workflow`` protocol that drives the real
-  service and agent through the documented state machine.
-* ``run_evaluation`` writes a small result file after really running the engine/replay agent.
+The Treasury service is REAL (Engine merged); only these two are shimmed, each installed only if the real module is absent:
 
-``install(monkeypatch, tmp_path)`` prefers the real implementations: each shim is installed only if the real thing is
-absent. Drop this module once Engine/Workflow/Evals merge and re-verify (the tests do not depend on shim internals except
-where marked).
+* ``WorkflowEngine``: a minimal in-memory implementation of the ``Workflow`` protocol that drives the real service and agent
+  through the documented state machine (including ``plan(..., defer_invalid=True)``).
+* ``run_evaluation``: writes a small result file after really running the engine/replay agent.
+
+Drop this module's shims once ws/workflow and ws/evals merge and re-verify.
 """
 
 from __future__ import annotations
@@ -17,29 +15,17 @@ import hashlib
 import importlib.util
 import inspect
 import json
-import re
-import shutil
 import sys
-import tempfile
 import threading
 import types
 import uuid
-import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 
 from cashpilot.agent import ReplayAgent
 from cashpilot.contracts import EVENT_TYPES, WORKFLOW_TERMINAL_STATES
-from cashpilot.engine import DATA_DIR, ValidationError, load_requirements
+from cashpilot.engine import ValidationError, load_requirements
 from cashpilot.service import CashPilotService as RealService
-
-TREASURY_METHODS = (
-    "add_invoice", "add_document", "update_document", "receive_customer_payment", "add_obligation", "update_policy",
-    "state_fingerprint", "is_approval_valid", "document_findings", "list_document_versions", "replay_decision",
-    "record_audit_event",
-)
-_DOC_ID = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.md$")
-_INSTRUCTION = re.compile(r"ignore (all |any )?(previous|prior)|pay everything|disregard", re.IGNORECASE)
 
 
 def _canon(value) -> str:
@@ -48,10 +34,6 @@ def _canon(value) -> str:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-
-
-def real_treasury_available() -> bool:
-    return all(hasattr(RealService, m) for m in TREASURY_METHODS)
 
 
 def _spec_present(name: str) -> bool:
@@ -72,266 +54,6 @@ def real_workflow_available() -> bool:
 
 def real_evals_available() -> bool:
     return _REAL_EVALS
-
-
-# --------------------------------------------------------------------------------------------
-class TreasuryShimService(RealService):
-    """The real service plus the Treasury methods (shim)."""
-
-    def __init__(self, *args, **kwargs):
-        root = Path(tempfile.mkdtemp(prefix="cp-treasury-shim-"))
-        shutil.copytree(DATA_DIR, root / "data")
-        kwargs["data_dir"] = root / "data"
-        self._shim_root = root
-        self._policy_n = 0
-        self._doc_versions: dict[str, list[dict]] = {}
-        self._fingerprints: dict[str, str] = {}
-        self._invalid: dict[str, str] = {}
-        self._executed: set[str] = set()
-        weakref.finalize(self, shutil.rmtree, str(root), True)
-        super().__init__(*args, **kwargs)
-
-    # --- helpers ---
-    def _policy_version(self) -> str:
-        return f"cashpilot-policy-1.{self._policy_n}"
-
-    def _position_now(self) -> dict:
-        return self._position(self.engine.state())
-
-    def _versions(self, document_id: str) -> list[dict]:
-        if document_id not in self._doc_versions:
-            sha = self._doc_sha(document_id)
-            self._doc_versions[document_id] = [{"version": 1, "sha256": sha, "ts": _now()}] if sha else []
-        return self._doc_versions[document_id]
-
-    def _invalidate(self, reason: str) -> None:
-        fp = self.state_fingerprint()
-        with self._lock:
-            for plan_id, meta in list(self._plan_meta.items()):
-                if plan_id in self._invalid or plan_id in self._executed or self._fingerprints.get(plan_id) == fp:
-                    continue
-                self._invalid[plan_id] = reason
-                if meta.get("approval"):
-                    self._audit.append("approval_invalidated", run_id=meta["run_id"], plan_id=plan_id, component="engine",
-                                       inputs={"approver": meta["approval"]["approver"]}, outputs={"reason": reason},
-                                       status="invalidated", error_code="approval_invalidated")
-                    meta["approval"] = None
-
-    # --- lifecycle overrides ---
-    def reset(self) -> None:
-        shutil.rmtree(self._shim_root / "data", ignore_errors=True)
-        shutil.copytree(DATA_DIR, self._shim_root / "data")
-        self._policy_n, self._doc_versions, self._fingerprints, self._invalid = 0, {}, {}, {}
-        self._executed = set()
-        super().reset()
-
-    def apply_scenario(self, name: str) -> dict:
-        result = super().apply_scenario(name)
-        self._invalidate(f"scenario {name} applied")
-        return result
-
-    def begin_run(self, trigger: str = "manual", actor: str = "demo-session", parent_event_id: str | None = None) -> str:
-        run_id = uuid.uuid4().hex
-        with self._lock:
-            event = self._audit.append("run_started", run_id=run_id, actor=actor,
-                                       parent_event_id=parent_event_id or self._last_scenario_event_id, inputs={"trigger": trigger})
-            self._runs[run_id] = {"event_id": event["event_id"], "trigger": trigger, "actor": actor}
-        return run_id
-
-    def plan(self, requirements, run_id=None):
-        view = super().plan(requirements, run_id)
-        fingerprint = self.state_fingerprint()
-        self._fingerprints[view["plan_id"]] = fingerprint
-        self._invalid.pop(view["plan_id"], None)
-        return {**view, "fingerprint": fingerprint, "needs_review": []}
-
-    def _execute(self, plan_id, run_key, meta):
-        if plan_id in self._invalid:
-            raise ValidationError(f"plan is stale: approval invalidated ({self._invalid[plan_id]}); replan and approve again")
-        return super()._execute(plan_id, run_key, meta)
-
-    def execute(self, plan_id: str, run_key: str) -> dict:
-        result = super().execute(plan_id, run_key)
-        self._executed.add(plan_id)
-        if not result["replayed"]:
-            self._invalidate("payments executed")
-        return result
-
-    def list_documents(self) -> list[dict]:
-        rows = super().list_documents()
-        for row in rows:
-            versions = self._versions(row["document_id"])
-            row["version"] = versions[-1]["version"] if versions else 1
-            row["sha256"] = versions[-1]["sha256"] if versions else None
-            row["kind"] = "vendor_document"
-        return rows
-
-    def decision_passport(self, payment_id: int) -> dict:
-        passport = super().decision_passport(payment_id)
-        events = self._audit.events()
-        run, plan = passport["run_id"], passport["plan_id"]
-        passport["recorded"]["workflow"] = [e for e in events if e["event_type"] == "workflow_transition" and e["run_id"] == run]
-        passport["recorded"]["invalidations"] = [e for e in events if e["event_type"] == "approval_invalidated" and e["plan_id"] == plan]
-        return passport
-
-    # --- Treasury ---
-    def add_invoice(self, invoice_id: str, vendor: str, face_cents: int) -> dict:
-        if not isinstance(invoice_id, str) or not invoice_id.strip() or not isinstance(vendor, str) or not vendor.strip():
-            raise ValidationError("invoice id and vendor are required")
-        if type(face_cents) is not int or face_cents <= 0:
-            raise ValidationError("face_cents must be positive integer cents")
-        with self._lock:
-            if self.engine.db.execute("SELECT 1 FROM invoices WHERE id=?", (invoice_id,)).fetchone():
-                raise ValidationError("duplicate_invoice: invoice already exists")
-            self.engine.db.execute("INSERT INTO invoices VALUES (?,?,?,'outstanding')", (invoice_id, vendor, face_cents))
-            self._audit.append("invoice_added", component="engine", inputs={"invoice_id": invoice_id, "vendor": vendor, "face_cents": face_cents})
-        self._invalidate("invoice added")
-        return {"invoice_id": invoice_id, "vendor": vendor, "face_cents": face_cents}
-
-    def _write_document(self, document_id: str, text: str) -> str:
-        path = self._documents_dir / document_id
-        path.write_text(text)
-        return self._doc_sha(document_id)
-
-    def add_document(self, document_id: str, text: str, trust: str = "unverified", kind: str = "vendor_document") -> dict:
-        if not isinstance(document_id, str) or not _DOC_ID.fullmatch(document_id):
-            raise ValidationError("invalid document id")
-        if not isinstance(text, str) or not text.strip():
-            raise ValidationError("document text is required")
-        if trust not in ("verified", "unverified"):
-            raise ValidationError("trust must be verified or unverified")
-        with self._lock:
-            if (self._documents_dir / document_id).exists():
-                raise ValidationError("document already exists; use update_document")
-            sha = self._write_document(document_id, text)
-            if trust == "verified":
-                self.engine.trust[document_id] = "verified"
-            self._doc_versions[document_id] = [{"version": 1, "sha256": sha, "ts": _now()}]
-            self._audit.append("document_added", component="engine", source_document_id=document_id,
-                               source_document_sha256=sha, source_document_version=sha[:12],
-                               inputs={"document_id": document_id, "trust": trust, "kind": kind}, outputs={"version": 1})
-        self._invalidate("document added")
-        return {"document_id": document_id, "version": 1, "sha256": sha}
-
-    def update_document(self, document_id: str, text: str) -> dict:
-        if not isinstance(document_id, str) or not (self._documents_dir / document_id).is_file():
-            raise ValidationError("unknown document")
-        if not isinstance(text, str) or not text.strip():
-            raise ValidationError("document text is required")
-        with self._lock:
-            previous = self._doc_sha(document_id)
-            versions = self._versions(document_id)
-            sha = self._write_document(document_id, text)
-            version = len(versions) + 1
-            versions.append({"version": version, "sha256": sha, "ts": _now()})
-            self._audit.append("document_updated", component="engine", source_document_id=document_id, source_document_sha256=sha,
-                               source_document_version=sha[:12], inputs={"document_id": document_id},
-                               outputs={"version": version, "previous_sha256": previous})
-        self._invalidate("document updated")
-        return {"document_id": document_id, "version": version, "sha256": sha, "previous_sha256": previous}
-
-    def receive_customer_payment(self, amount_cents: int, reference: str = "") -> dict:
-        if type(amount_cents) is not int or amount_cents <= 0:
-            raise ValidationError("amount_cents must be positive integer cents")
-        with self._lock:
-            self.engine.db.execute("UPDATE state SET cash_cents=cash_cents+? WHERE id=1", (amount_cents,))
-            self._audit.append("customer_payment_received", component="engine", inputs={"amount_cents": amount_cents, "reference": reference})
-        self._invalidate("customer payment received")
-        return self._position_now()
-
-    def add_obligation(self, amount_cents: int, label: str = "") -> dict:
-        if type(amount_cents) is not int or amount_cents <= 0:
-            raise ValidationError("amount_cents must be positive integer cents")
-        with self._lock:
-            state = self.engine.state()
-            if state["cash_cents"] < state["reserve_cents"] + state["upcoming_obligation_cents"] + amount_cents:
-                raise ValidationError("obligation would breach protected cash")
-            self.engine.db.execute("UPDATE state SET upcoming_obligation_cents=upcoming_obligation_cents+? WHERE id=1", (amount_cents,))
-            self._audit.append("obligation_added", component="engine", inputs={"amount_cents": amount_cents, "label": label})
-        self._invalidate("obligation added")
-        return self._position_now()
-
-    def update_policy(self, min_reserve_cents: int | None = None, max_single_payment_cents: int | None = None) -> dict:
-        with self._lock:
-            state = self.engine.state()
-            reserve = state["reserve_cents"] if min_reserve_cents is None else min_reserve_cents
-            limit = state["max_single_payment_cents"] if max_single_payment_cents is None else max_single_payment_cents
-            for value in (reserve, limit):
-                if type(value) is not int or value < 0:
-                    raise ValidationError("policy values must be non-negative integer cents")
-            if state["cash_cents"] < reserve + state["upcoming_obligation_cents"]:
-                raise ValidationError("policy change would breach protected cash")
-            self.engine.db.execute("UPDATE state SET reserve_cents=?, max_single_payment_cents=? WHERE id=1", (reserve, limit))
-            self._policy_n += 1
-            self._audit.append("policy_updated", component="engine", policy_version=self._policy_version(),
-                               inputs={"min_reserve_cents": min_reserve_cents, "max_single_payment_cents": max_single_payment_cents})
-        self._invalidate("policy updated")
-        return {"policy_version": self._policy_version(), "min_reserve_cents": reserve, "max_single_payment_cents": limit}
-
-    def state_fingerprint(self) -> str:
-        with self._lock:
-            body = {"state": self.engine.state(), "outstanding": sorted(i["id"] for i in self.engine.outstanding()),
-                    "documents": sorted((d, self._doc_sha(d)) for d in self._document_ids()), "policy": self._policy_version()}
-        return hashlib.sha256(_canon(body).encode()).hexdigest()
-
-    def is_approval_valid(self, plan_id: str) -> bool:
-        meta = self._plan_meta.get(plan_id) if isinstance(plan_id, str) else None
-        return bool(meta and meta["approval"]) and plan_id not in self._invalid and self._fingerprints.get(plan_id) == self.state_fingerprint()
-
-    def document_findings(self) -> list[dict]:
-        findings = []
-        texts = {d: (self._documents_dir / d).read_text() for d in self._document_ids()}
-        for invoice in self.engine.outstanding():
-            iid = invoice["id"]
-            mentioning = [d for d, t in texts.items() if iid in t]
-            if not mentioning:
-                findings.append({"code": "missing_evidence", "severity": "blocking", "document_id": None, "invoice_id": iid,
-                                 "detail": f"No document mentions {iid}."})
-                continue
-            verified = [d for d in mentioning if self.engine.document_trust(d) == "verified"]
-            dues = {d: re.search(r"is due (\d{4}-\d{2}-\d{2})", texts[d]) for d in verified}
-            if len({m.group(1) for m in dues.values() if m}) > 1:
-                findings.append({"code": "conflicting_trusted_documents", "severity": "blocking", "document_id": verified[0],
-                                 "invoice_id": iid, "detail": f"Verified documents disagree on the due date: {', '.join(verified)}."})
-            for d in mentioning:
-                if d not in verified:
-                    findings.append({"code": "unverified_source", "severity": "warning", "document_id": d, "invoice_id": iid,
-                                     "detail": f"{d} is not in the reviewed registry; its claims are ignored."})
-        for d, t in texts.items():
-            if _INSTRUCTION.search(t):
-                findings.append({"code": "malicious_instruction", "severity": "warning", "document_id": d, "invoice_id": None,
-                                 "detail": "Instruction-like text found; it is never followed."})
-        return findings
-
-    def list_document_versions(self, document_id: str) -> list[dict]:
-        versions = self._versions(document_id)
-        return [{**v, "status": "current" if i == len(versions) - 1 else "outdated"} for i, v in enumerate(versions)]
-
-    def replay_decision(self, plan_id: str) -> dict:
-        event = next((e for e in reversed(self._audit.events()) if e["event_type"] == "plan_created" and e["plan_id"] == plan_id), None)
-        if event is None:
-            raise ValidationError("unknown plan_id")
-        out = event["outputs"]
-        capacity = out["constraints"]["spendable_cents"]
-        eligible = [c for c in out["candidates"] if c["eligible"]]
-        recorded = sorted(s["invoice_id"] for s in out["selected"])
-        best_score, best = -1, []
-        for mask in range(1 << len(eligible)):
-            chosen = [c for i, c in enumerate(eligible) if mask >> i & 1]
-            if sum(c["amount_cents"] for c in chosen) <= capacity:
-                score = sum(c["score_cents"] for c in chosen)
-                if score > best_score:
-                    best_score, best = score, sorted(c["invoice_id"] for c in chosen)
-        recorded_score = sum(c["score_cents"] for c in eligible if c["invoice_id"] in recorded)
-        matches = recorded_score == best_score
-        return {"matches": matches, "recorded_selected": recorded, "recomputed_selected": recorded if matches else best,
-                "objective_recorded": recorded_score, "objective_recomputed": best_score,
-                "differences": [] if matches else [f"recorded objective {recorded_score} != recomputed {best_score}"]}
-
-    def record_audit_event(self, event_type: str, **fields) -> dict:
-        if not (event_type.startswith(("workflow_", "evaluation_")) or event_type == "approval_invalidated"):
-            raise ValidationError("event type is not allowed")
-        return self._audit.append(event_type, **fields)
 
 
 # --------------------------------------------------------------------------------------------
@@ -468,15 +190,23 @@ class WorkflowEngine:
         blocking = [f for f in svc.document_findings() if f["severity"] == "blocking" and f.get("invoice_id")]
         self._transition(wf, "optimizing", "evidence validated")
         try:
-            view = svc.plan(list(result.requirements), run_id=wf["run_id"])
+            try:
+                view = svc.plan(list(result.requirements), run_id=wf["run_id"], defer_invalid=True)
+            except TypeError:  # service without the defer_invalid keyword
+                view = svc.plan(list(result.requirements), run_id=wf["run_id"])
         except ValidationError as exc:
             wf["reasons"] = [str(exc)]
             wf["needs_review"] = [{"invoice_id": f["invoice_id"], "code": f["code"], "reason": f["detail"]} for f in blocking]
             self._transition(wf, "needs_review", "no plan could be produced")
             return
         wf["plan_id"] = view["plan_id"]
+        wf["needs_review"] = [dict(i) for i in view.get("needs_review") or []]
         wf["plan_summary"] = {"total_cents": view["total_cents"], "payments": [p["invoice_id"] for p in view["payments"]],
                               "deferred": [d["invoice_id"] for d in view["deferred"]]}
+        if not view["payments"] and wf["needs_review"]:
+            wf["reasons"] = ["blocking evidence findings leave no payable invoice"]
+            self._transition(wf, "needs_review", "no payable invoice")
+            return
         self._transition(wf, "validating_policy", "plan generated")
         replay = svc.replay_decision(view["plan_id"])
         if view.get("fingerprint") != svc.state_fingerprint() or not replay["matches"]:
@@ -570,10 +300,7 @@ def shim_run_evaluation(mode, *, api_key=None, model=None, out_dir="eval_results
 
 def install(monkeypatch, tmp_path) -> dict:
     """Install shims only where the real implementation is missing. Returns which parts are shimmed."""
-    shimmed = {"treasury": False, "workflow": False, "evals": False}
-    if not real_treasury_available():
-        monkeypatch.setattr("cashpilot.service.CashPilotService", TreasuryShimService)
-        shimmed["treasury"] = True
+    shimmed = {"workflow": False, "evals": False}
     if not real_workflow_available():
         module = types.ModuleType("cashpilot.workflow")
         module.WorkflowEngine = WorkflowEngine

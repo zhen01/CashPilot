@@ -478,7 +478,8 @@ def payments(ctx: dict) -> None:
                 st.caption(f"Avoids {dollars(p.get('avoided_cost_cents'))} · source trust: {p.get('trust', 'unknown')}")
     with right:
         st.subheader("Deferred")
-        deferred = out.get("deferred") or []
+        held = {str(r.get("invoice_id")) for r in (out.get("needs_review") or wf.get("needs_review") or [])}
+        deferred = [d for d in out.get("deferred") or [] if d.get("invoice_id") not in held]
         if not deferred:
             st.caption("Nothing deferred.")
         for d in deferred:
@@ -521,8 +522,14 @@ def payments(ctx: dict) -> None:
         st.markdown("Approving authorizes exactly this plan:")
         st.code(plan_id, language=None)
         fingerprint = out.get("fingerprint") or details.get("fingerprint")
+        if not fingerprint and has_treasury() and state == "awaiting_authorization":
+            try:
+                fingerprint = ss.service.state_fingerprint()
+            except Exception:  # noqa: BLE001
+                fingerprint = None
         if fingerprint:
-            st.caption(f"State fingerprint {str(fingerprint)[:16]}")
+            st.caption(f"Current state fingerprint {str(fingerprint)[:16]}: this approval stays valid only while the books, "
+                       "documents and policy it was computed from are unchanged.")
         approval = wf.get("approval")
         valid = approval_valid(wf)
         if approval and (valid or state == "completed"):
@@ -1023,6 +1030,11 @@ def replay_panel(ctx: dict) -> None:
         a.json({"selected": result.get("recorded_selected"), "objective": result.get("objective_recorded")}, expanded=False)
         b.markdown("**Recomputed**")
         b.json({"selected": result.get("recomputed_selected"), "objective": result.get("objective_recomputed")}, expanded=False)
+        integrity = result.get("integrity")
+        if isinstance(integrity, dict):
+            st.caption("Audit chain at replay time: " + ("verified" if integrity.get("ok") else
+                                                         f"FAILED at record {integrity.get('first_bad_seq')}")
+                       + ". Tamper-evident, not tamper-proof.")
 
 
 # --- Documents -----------------------------------------------------------------------

@@ -105,17 +105,52 @@ def test_later_event_supersedes_workflow_and_blocks_stale_execution(ws):
     assert ws.button(key="ws_approve").disabled
 
 
-def test_invoice_without_document_needs_review_and_can_be_dismissed(ws):
+@pytest.fixture
+def no_requirements_agent(monkeypatch):
+    """An agent that finds nothing (e.g. an LLM failure): the engine cannot plan, so the workflow needs review."""
+    from cashpilot.contracts import AgentResult
+
+    class Empty:
+        def run(self, tools, on_event=None):
+            return AgentResult([], (), "replay", ("Missing evidence: the agent produced no requirements",))
+
+    import wiring
+
+    monkeypatch.setattr(wiring, "make_agent", lambda api_key=None, model=None: (Empty(), "agent"))
+
+
+def test_invoice_without_document_is_held_for_review_inside_the_plan(ws):
     submit_preset(ws, "invoice_received", "Invoice without any document (missing evidence)")
     wf = workflows(ws)[-1]
-    assert wf["state"] == "needs_review"
+    held = {r["invoice_id"]: r for r in wf["needs_review"]}
+    assert "MISC-001" in held and held["MISC-001"]["code"] == "missing_evidence"
+    assert "MISC-001" not in (wf["plan_summary"] or {}).get("payments", [])
+    assert wf["state"] == "awaiting_authorization"  # other invoices stay payable; the held one is never paid or guessed
+    go(ws, "Payments")
+    shown = everything(ws)
+    assert "Needs review" in shown and "MISC-001" in shown and "missing_evidence" in shown
+    go(ws, "Overview")
+    assert "MISC-001" in everything(ws)
+    press(ws, "ws_to_payments")
+    press(ws, "ws_approve")
+    press(ws, "ws_execute")
+    assert "MISC-001" not in {r["invoice_id"] for r in ws.session_state.service.get_ledger()}
+
+
+def test_workflow_without_requirements_needs_review_and_can_be_dismissed(ws, no_requirements_agent):
+    submit_preset(ws, "obligation_detected", "Payroll run")
+    wf = workflows(ws)[-1]
+    assert wf["state"] == "needs_review" and wf["reasons"]
+    go(ws, "Payments")
+    assert wf["reasons"][0] in everything(ws)
+    assert not any(b.key in ("ws_approve", "ws_execute") and not b.disabled for b in ws.button)
+    go(ws, "Overview")
+    assert "needs review" in everything(ws).lower()
     go(ws, "Agent Activity")
-    assert any(b.key == f"ws_resolve_{wf['workflow_id']}" for b in ws.button)
     ws.radio(key=f"resolve_{wf['workflow_id']}").set_value("dismiss").run()
     press(ws, f"ws_resolve_{wf['workflow_id']}")
-    assert [w for w in workflows(ws) if w["workflow_id"] == wf["workflow_id"]][0]["state"] != "needs_review"
-    go(ws, "Overview")
-    assert not ws.exception
+    assert [w for w in workflows(ws) if w["workflow_id"] == wf["workflow_id"]][0]["state"] == "rejected"
+    assert not ws.session_state.service.get_ledger()
 
 
 def test_unverified_document_invoice_is_never_in_pay_now(ws):
@@ -128,13 +163,36 @@ def test_unverified_document_invoice_is_never_in_pay_now(ws):
     assert "unverified" in everything(ws).lower()
 
 
-def test_evidence_conflict_shows_on_documents_page(ws):
+def test_evidence_conflict_blocks_the_invoice_everywhere(ws):
     submit_preset(ws, "evidence_conflict_detected")
     assert not ws.error
+    service = ws.session_state.service
+    blocking = [f for f in service.document_findings() if f["severity"] == "blocking"]
+    assert blocking and {f["invoice_id"] for f in blocking} == {"CLOUD-001"}
+    wf = workflows(ws)[-1]
+    assert [r["invoice_id"] for r in wf["needs_review"]] == ["CLOUD-001"]
     go(ws, "Documents")
-    assert "conflicting_notice.md" in everything(ws)
+    shown = everything(ws)
+    assert "conflicting_notice.md" in shown and "blocking: conflicting_trusted_documents" in shown
+    go(ws, "Payments")
+    shown = everything(ws)
+    assert "Needs review" in shown and "Held out of the plan" in shown
+    assert str(service.state_fingerprint())[:16] in shown
+    press(ws, "ws_approve")
+    press(ws, "ws_execute")
+    assert "CLOUD-001" not in {r["invoice_id"] for r in service.get_ledger()}
     go(ws, "Trust Center")
+    assert "conflicting_trusted_documents" in everything(ws)
+
+
+def test_contract_update_creates_a_new_document_version(ws):
+    docs = ws.session_state.service.list_documents()
+    submit_preset(ws, "contract_updated")
+    versions = ws.session_state.service.list_document_versions(docs[0]["document_id"])
+    assert [v["version"] for v in versions][-2:] == [1, 2]
+    go(ws, "Documents")
     assert not ws.exception
+    assert any("Version" in d.value.columns and 2 in set(d.value["Version"]) for d in ws.dataframe)
 
 
 def test_policy_change_event_changes_the_reserve_through_the_event_path(ws):
@@ -167,6 +225,7 @@ def test_trust_center_passport_verify_export_and_replay(ws):
     press(ws, "ws_replay")
     assert ws.session_state.replay_result["matches"] is True
     assert "Replay matches" in texts(ws)
+    assert "Audit chain at replay time: verified" in texts(ws)
 
 
 def test_evaluation_results_are_not_run_until_the_harness_writes_them(ws):
@@ -224,18 +283,6 @@ def test_two_sessions_do_not_share_workflows_or_books(monkeypatch, tmp_path):
     go(b, "Overview")
     assert metrics(b)["Cash balance"] == "$25,000.00"
     assert a.session_state.service is not b.session_state.service
-
-
-def test_needs_review_workflow_lists_reasons_and_exceptions(ws):
-    submit_preset(ws, "invoice_received", "Invoice without any document (missing evidence)")
-    wf = workflows(ws)[-1]
-    shown = everything(ws)
-    assert wf["state"] == "needs_review" and wf["reasons"]
-    assert wf["reasons"][0] in shown or "MISC-001" in shown
-    go(ws, "Overview")
-    assert "needs review" in everything(ws).lower()
-    go(ws, "Payments")
-    assert not any(b.key in ("ws_approve", "ws_execute") and not b.disabled for b in ws.button)
 
 
 def test_passport_shows_workflow_transitions_for_workflow_payments(ws):
