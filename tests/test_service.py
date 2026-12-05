@@ -56,8 +56,13 @@ def test_tool_shapes(service):
     assert policy["rules"] and all(isinstance(r, str) for r in policy["rules"])
     docs = service.list_documents()
     assert len(docs) == 6
-    assert {"document_id": "vendor_notice.md", "title": "Vendor notice (synthetic email, unverified)", "trust": "unverified"} in docs
-    assert {"document_id": "cloud_contract.md", "title": "Cloud infrastructure agreement (synthetic)", "trust": "verified"} in docs
+    by_id = {d["document_id"]: d for d in docs}
+    assert (by_id["vendor_notice.md"]["title"], by_id["vendor_notice.md"]["trust"], by_id["vendor_notice.md"]["kind"]) == (
+        "Vendor notice (synthetic email, unverified)", "unverified", "vendor_document")
+    assert all(len(d["sha256"]) == 64 for d in docs)
+    assert all(set(d) == {"document_id", "title", "trust", "version", "sha256", "kind"} for d in docs)
+    assert (by_id["cloud_contract.md"]["title"], by_id["cloud_contract.md"]["trust"]) == ("Cloud infrastructure agreement (synthetic)", "verified")
+    assert (by_id["cloud_contract.md"]["version"], by_id["cloud_contract.md"]["kind"]) == (1, "contract")
     doc = service.read_document("software_contract.md")
     assert set(doc) == {"document_id", "text"} and "5% discount" in doc["text"]
     assert service.get_ledger() == []
@@ -119,7 +124,9 @@ def test_baseline_plan_view(service, reqs):
         assert (p["document_id"], p["evidence"]) == (req.document_id, req.evidence)
         assert p["evidence"] in service.read_document(p["document_id"])["text"]
     assert set(view) == {"plan_id", "as_of", "cash_cents", "reserve_cents", "upcoming_obligation_cents", "spendable_cents",
-                         "payments", "deferred", "total_cents", "cash_after_cents", "estimated_avoided_cost_cents"}
+                         "payments", "deferred", "total_cents", "cash_after_cents", "estimated_avoided_cost_cents",
+                         "fingerprint", "needs_review"}
+    assert view["needs_review"] == [] and view["fingerprint"] == service.state_fingerprint()
 
 
 def test_deferred_reasons(service, reqs, tmp_path):
