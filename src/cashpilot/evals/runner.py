@@ -103,6 +103,8 @@ def _limitations(mode: str, scenarios: list[dict], execution: dict, adversarial:
         for c in s["cases"]:
             if c["status"] == "not_applicable":
                 notes.append(f"not_applicable: {s['id']}/{c['name']}: {c['reason']}")
+            elif c["status"] in ("failed", "error") and c.get("known_issue"):
+                notes.append(f"KNOWN ISSUE (case fails): {s['id']}/{c['name']}: {c['known_issue']}")
     if mode == "engine":
         notes.append("Engine mode runs no agent: the agent-level adversarial path, LLM-failure fallback and passport completeness are measured in replay/live mode only.")
     if mode == "live":

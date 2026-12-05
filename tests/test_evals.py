@@ -116,8 +116,20 @@ def test_replay_mode_measures_agent_paths(replay_run):
 
 def test_no_scenario_failed_in_either_mode(engine_run, replay_run):
     for result, _ in (engine_run, replay_run):
-        failed = [(s["id"], c["name"]) for s in result["scenarios"] for c in s["cases"] if c["status"] in ("failed", "error")]
+        failed = [(s["id"], c["name"]) for s in result["scenarios"] for c in s["cases"]
+                  if c["status"] in ("failed", "error") and "known_issue" not in c]
         assert failed == []
+
+
+def test_missing_approval_revocation_is_measured_not_hidden(engine_run):
+    """Until Treasury.revoke_approval exists, a rejected/failed workflow leaves its plan executable through the service."""
+    case = next(c for c in by_id(engine_run[0], "invalidated_approvals")["cases"] if c["name"] == "workflow_closed_workflow_leaves_no_executable_approval")
+    observed = by_id(engine_run[0], "invalidated_approvals")["observed"][case["name"]]
+    if hasattr(CashPilotService, "revoke_approval"):
+        assert case["status"] == "passed"
+    else:
+        assert case["status"] == "failed" and "revoke_approval" in case["known_issue"]
+        assert all(p["approval_still_valid_at_service"] is True and p["ledger_rows_after_direct_call"] > 0 for p in observed.values())
 
 
 def test_deterministic_given_seed(engine_run, tmp_path):

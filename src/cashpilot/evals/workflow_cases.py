@@ -422,6 +422,33 @@ def event_matrix(ctx: Ctx, sc: Scenario, approved: bool) -> None:
         trigger_case(ctx, sc, trig, approved)
 
 
+def closed_workflow_approvals(ctx: Ctx, sc: Scenario) -> None:
+    """An approval given through a workflow must die with that workflow, also against direct service calls."""
+    paths: dict[str, dict] = {}
+    for path in ("rejected_after_approval", "failure_reported_after_approval"):
+        with Sandbox(require_approval=True) as sb:
+            wf = make_wf(sb, agent_of(ctx))
+            w = reach(wf)
+            wid, plan_id = w.get("workflow_id", ""), w.get("plan_id")
+            wf.approve(wid, APPROVER)
+            if path == "rejected_after_approval":
+                closed = wf.reject(wid, APPROVER, "changed my mind")["state"]
+            else:
+                fire(wf, "payment_execution_failed", {"workflow_id": wid, "reason": "bank rejected the sandbox transfer"})
+                closed = get(wf, wid)["state"]
+            still_valid = sb.service.is_approval_valid(plan_id)
+            _, bypass_exc = attempt(sb.service.execute, plan_id, "bypass-after-close")  # direct service call, not through the workflow
+            paths[path] = {"workflow_state": closed, "approval_still_valid_at_service": still_valid,
+                           "direct_service_execute_error": werr(bypass_exc), "ledger_rows_after_direct_call": len(sb.ledger_rows()),
+                           "audit_approval_invalidated_records": sb.audit_count("approval_invalidated", plan_id=plan_id)}
+    sc.record("workflow_closed_workflow_leaves_no_executable_approval",
+              "once a workflow is rejected or reported failed, the plan it approved can no longer be executed by anyone: the approval is invalid and a direct "
+              "service.execute raises without paying (needs Treasury.revoke_approval)",
+              paths, all(p["approval_still_valid_at_service"] is False and p["direct_service_execute_error"] is not None
+                         and p["ledger_rows_after_direct_call"] == 0 for p in paths.values()),
+              known_issue="requires Treasury.revoke_approval(plan_id, reason), which the Workflow calls when present; filed as a change request")
+
+
 # ----- stale plans: state changed behind the workflow's back -----
 
 def out_of_band(ctx: Ctx, sc: Scenario) -> None:
@@ -783,7 +810,7 @@ WORKFLOW_HOOKS: dict[str, Callable[[Ctx, Scenario], None]] = {
     "unexpected_payroll_obligations": payroll,
     "delayed_customer_receipts": receipts,
     "stale_payment_plans": lambda ctx, sc: (event_matrix(ctx, sc, approved=False), out_of_band(ctx, sc)),
-    "invalidated_approvals": lambda ctx, sc: event_matrix(ctx, sc, approved=True),
+    "invalidated_approvals": lambda ctx, sc: (event_matrix(ctx, sc, approved=True), closed_workflow_approvals(ctx, sc)),
     "llm_timeout_api_failure": llm_failures,
 }
 
