@@ -26,14 +26,20 @@ PYTHONPATH=src .venv/bin/streamlit run app/streamlit_app.py \
 
 In a Coder workspace the preview URL is `echo "$VSCODE_PROXY_URI" | sed 's/{{port}}/8501/'`. It is private to the owner until the port is shared (workspace page, **Open ports**).
 
-### Agent modes
+### Agent modes and bring-your-own-key (BYOK)
+
+No server-side key is needed. Open **AI configuration** in the sidebar, pick OpenAI, paste your own API key (password field), choose a model, optionally press **Test Connection**, tick the data-disclosure box, then run the agent.
 
 | Mode | When | Banner |
 |------|------|--------|
-| LIVE LLM | `OPENAI_API_KEY` is set (optional `CASHPILOT_MODEL`, default `gpt-4o-mini`) | LIVE LLM |
-| OFFLINE REPLAY | no key, or the LLM call failed (a warning is shown) | OFFLINE REPLAY |
+| LIVE LLM | you entered a key and accepted the disclosure | Live LLM mode |
+| OFFLINE REPLAY | no key, or the live call failed (the reason is shown) | Offline replay mode |
 
-Replay mode is deterministic: it still calls the same read-only tools and parses the documents itself, but no language model is involved. Set `CASHPILOT_FORCE_STUBS=1` to run the UI on canned stubs (used by some tests).
+- Replay is deterministic and needs no key or network; it calls the same read-only tools and parses the documents itself.
+- In live mode the synthetic vendor documents, invoice metadata and cash position the agent reads are sent to OpenAI. Use synthetic data only.
+- The key exists only in your browser session's server-side memory (`st.session_state`). It is never written to SQLite, files, logs, URLs or Git, and it is not shared across sessions. **Clear credentials** removes it. The server's `OPENAI_API_KEY` is intentionally ignored by the app.
+- Invalid keys, rate limits/quota, and API outages show a friendly message and fall back to replay. The LLM still only proposes requirements; the engine decides every amount.
+- `CASHPILOT_FORCE_STUBS=1` runs the UI on canned stubs (used by some tests). Run Streamlit from the repo root so `.streamlit/config.toml` (theme) is applied.
 
 ## How trust works
 
