@@ -97,6 +97,12 @@ Merge `integration/mvp` into your branch first. Trust policy and `explain_plan` 
 - **Agent:** trust-aware replay and LLM prompt, `data/documents/vendor_notice.md` (unverified, injection demo), warnings, tests.
 - **Frontend:** explanations, evidence and discount breakdown, before/after cash chart, LIVE LLM vs OFFLINE REPLAY labels, trust badges, `explain_plan` in stubs, demo-order AppTest.
 
+## Phase 5 — Audit trail and decision passport (Lead directive)
+Spec: AGENTS.md 'Audit trail contract'. Branch from `integration/audit` (merge it into your ws branch first). Order: Engine, Agent (tiny), Frontend (can start against the spec with a fake Auditable).
+- [ ] Engine: `audit.py` AuditStore + hash chain + sanitization; service integration (`begin_run`, `tools_for_run`, `record_agent_result`, `approve`, approval/evidence gates, reconciliation, passport, export); tests per acceptance list.
+- [ ] Agent: `call_id` in Tracer; verify agents work with `tools_for_run` wrapper; secret scrubbing unchanged.
+- [ ] Frontend: demo-session identity, Approve -> `approve`, Run -> audited run, Decision Passport expanders on ledger, Verify audit button, export, hide when not Auditable; AppTest incl. two-session isolation and key never in audit views.
+
 ## Change requests
 _Add a line: `[from stream] → [owner]: what and why`. Owners tick it off when done._
 
