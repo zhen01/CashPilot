@@ -105,3 +105,32 @@ def check_connection(api_key: str, model: str) -> Connection:
     except Exception:  # noqa: BLE001 - never leak exception text that might carry the key
         return Connection(False, "unknown", "")
     return Connection(bool(getattr(result, "ok", False)), str(getattr(result, "code", "unknown")), "")
+
+
+def make_workflow(service: Any, agent: Any) -> tuple[Any | None, str]:
+    """Create this session's workflow engine, or ``(None, reason)`` when the build lacks it.
+
+    The reason is one of ``"stubs"``, ``"no_workflow_module"`` or ``"no_treasury"`` so the UI can say so
+    honestly instead of showing mock data.
+    """
+    if _force_stubs():
+        return None, "stubs"
+    try:
+        engine_cls = importlib.import_module("cashpilot.workflow").WorkflowEngine
+    except (ImportError, AttributeError):
+        return None, "no_workflow_module"
+    from cashpilot.contracts import Treasury
+
+    if not isinstance(service, Treasury):
+        return None, "no_treasury"
+    return engine_cls(service, agent), "engine"
+
+
+def eval_runner() -> Any | None:
+    """``cashpilot.evals.run_evaluation`` when available, else None."""
+    if _force_stubs():
+        return None
+    try:
+        return importlib.import_module("cashpilot.evals").run_evaluation
+    except (ImportError, AttributeError):
+        return None

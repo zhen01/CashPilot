@@ -208,3 +208,78 @@ def friendly_engine_error(label: str, message: str) -> str:
     if "stale" in low:
         return f"{label} blocked: the plan is stale because the financial state changed. Create a new plan."
     return f"{label} was rejected by the engine: {message}"
+
+
+# --- treasury workspace helpers ------------------------------------------------
+import json  # noqa: E402
+import os  # noqa: E402
+from decimal import Decimal, InvalidOperation  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+EVAL_MODES = ("engine", "replay", "live")
+
+STATE_LABELS = {
+    "received": "Received", "investigating": "Investigating", "validating_evidence": "Validating evidence",
+    "optimizing": "Optimizing", "validating_policy": "Validating policy",
+    "awaiting_authorization": "Awaiting authorization", "executing": "Executing", "reconciling": "Reconciling",
+    "completed": "Completed", "needs_review": "Needs review", "failed": "Failed", "superseded": "Superseded",
+    "rejected": "Rejected",
+}
+# state -> theme pill kind
+STATE_KINDS = {
+    "completed": "ok", "awaiting_authorization": "warn", "needs_review": "warn", "failed": "bad", "rejected": "bad",
+    "superseded": "neutral",
+}
+ATTENTION_STATES = ("awaiting_authorization", "needs_review", "failed")
+
+
+def state_label(state: str | None) -> str:
+    return STATE_LABELS.get(str(state), str(state or "unknown"))
+
+
+def state_kind(state: str | None) -> str:
+    return STATE_KINDS.get(str(state), "neutral")
+
+
+def to_cents(amount: Any) -> int:
+    """Dollar amount (number or text) to integer cents without float error; raises ValueError if invalid."""
+    try:
+        value = Decimal(str(amount).replace(",", "").replace("$", "").strip())
+    except InvalidOperation as exc:
+        raise ValueError("enter a dollar amount like 1200.00") from exc
+    if value < 0 or value != value.quantize(Decimal("0.01")):
+        raise ValueError("amount must be a non-negative dollar amount with at most two decimals")
+    return int(value * 100)
+
+
+def eval_dir() -> Path:
+    override = os.environ.get("CASHPILOT_EVAL_DIR")
+    return Path(override) if override else Path(__file__).resolve().parents[1] / "eval_results"
+
+
+def load_eval_results(directory: Path | None = None) -> dict[str, dict]:
+    """Read ``eval_results/<mode>.json`` files produced by the harness. Missing mode => ``{"status": "not_run"}``.
+
+    Nothing is synthesized: a file that cannot be parsed is reported as unreadable, not replaced.
+    """
+    directory = directory or eval_dir()
+    results: dict[str, dict] = {}
+    for mode in EVAL_MODES:
+        path = directory / f"{mode}.json"
+        if not path.is_file():
+            results[mode] = {"status": "not_run"}
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            results[mode] = {"status": "unreadable", "path": str(path)}
+            continue
+        results[mode] = data if isinstance(data, dict) else {"status": "unreadable", "path": str(path)}
+    return results
+
+
+def latest_plan_event(events: list[dict], plan_id: str | None) -> dict | None:
+    """The most recent recorded ``plan_created`` audit event for a plan id."""
+    if not plan_id:
+        return None
+    return next((e for e in reversed(events) if e.get("event_type") == "plan_created" and e.get("plan_id") == plan_id), None)

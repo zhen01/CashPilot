@@ -560,6 +560,10 @@ def render_passport(pid, passport: dict) -> None:
                 value = _why_selected(recorded.get("optimizer"), passport.get("invoice_id"))
             st.markdown(f"**{title}**")
             render_section(value)
+        for key, title in (("workflow", "Workflow transitions"), ("invalidations", "Approval invalidations")):
+            if recorded.get(key):
+                st.markdown(f"**{title}**")
+                render_section(recorded[key])
     generated = passport.get("generated") or {}
     with st.container(border=True, key=f"generated_{pid}"):
         st.markdown("**Generated explanation (not a recorded event)**")

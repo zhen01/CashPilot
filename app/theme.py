@@ -81,6 +81,10 @@ hr { border-color: var(--cp-hair); }
 .cp-pill-unverified { color: #A33A2B; background: rgba(163,58,43,.07); border-color: rgba(163,58,43,.45); }
 .cp-pill-live { color: #F5F2EB; background: #0F362A; border-color: #0F362A; }
 .cp-pill-replay { color: #0F362A; background: transparent; border-color: #0F362A; }
+.cp-pill-ok { color: #0F362A; background: rgba(15,54,42,.08); border-color: rgba(15,54,42,.35); }
+.cp-pill-warn { color: #B7791F; background: rgba(183,121,31,.08); border-color: rgba(183,121,31,.5); }
+.cp-pill-bad { color: #A33A2B; background: rgba(163,58,43,.07); border-color: rgba(163,58,43,.45); }
+.cp-pill-neutral { color: #54665f; background: rgba(84,102,95,.07); border-color: rgba(84,102,95,.35); }
 .cp-pill-stub { color: #B7791F; background: rgba(183,121,31,.08); border-color: rgba(183,121,31,.5); }
 [data-testid="stSidebar"] .cp-pill-live { background: #F5F2EB; color: #0F2821; border-color: #F5F2EB; }
 [data-testid="stSidebar"] .cp-pill-replay { color: #F5F2EB; border-color: rgba(245,242,235,.6); }
@@ -99,7 +103,7 @@ hr { border-color: var(--cp-hair); }
 </style>
 """
 
-_PILL_KINDS = {"verified", "corroborated", "unverified", "live", "replay", "stub"}
+_PILL_KINDS = {"verified", "corroborated", "unverified", "live", "replay", "stub", "ok", "warn", "bad", "neutral"}
 _BANNER_KINDS = {"llm", "replay", "stub", "fallback"}
 
 
