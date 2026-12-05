@@ -980,10 +980,9 @@ class WorkflowEngine:
                     self._reject_event(row[0], "interrupted: the outcome of applying this event is unknown; "
                                        "it was not re-applied, resubmit with a new idempotency_key", False)
             stuck = self._workflows_in(PIPELINE_STATES)
-            for old in stuck[:-1]:
-                old["superseded_by"] = stuck[-1]["workflow_id"]
-                self._transition(old, "superseded", "recovery: a newer workflow exists")
             for wf in stuck[-1:]:
+                self._supersede_open(wf["workflow_id"], wf["event_id"])  # every older open workflow is stale
+                wf = self._load(wf["workflow_id"])
                 self._audit("workflow_recovered", run_id=wf["run_id"],
                             inputs={"workflow_id": wf["workflow_id"], "state_at_recovery": wf["state"],
                                     "action": "re-run from investigating"})
