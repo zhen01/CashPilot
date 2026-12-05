@@ -61,6 +61,10 @@ Owns `src/cashpilot/agent/`, `data/documents/`. Depends on the frozen `ReadOnlyT
 - Note: `test_connection` is marked `__test__ = False` so importing it into a pytest module is not collected as a test.
 - Not verified: a real call to OpenAI (no key or network in the workspace).
 
+#### Phase 5 (audit trail, Agent part)
+- [x] `Tracer.new_call_id()` (`call-1`, `call-2`, ... deterministic, unique per run, shared with the fallback agent). `tool_call` and its `tool_result` share `TraceEvent.call_id`; a failed tool call (and bad arguments) gets a `warning` carrying the same `call_id`; every other event keeps `call_id=None`. Both ReplayAgent and LLMAgent (including its trust-check `list_documents` call, which now also emits a `tool_result`). Tools are invoked by keyword (`read_document(document_id=...)`), so a `tools_for_run` wrapper must accept keyword arguments.
+- [x] `tests/test_agent_audit.py`: pairing, determinism, recording wrapper with exactly the 7 methods, failing tool => warning not crash, sentinel key never in events/warnings, `to_dict()` shape.
+
 ### Stream 3 — Frontend & User Experience (`ws/frontend`)
 Owns `app/`. Depends on `Service` and `Agent`; starts on stubs.
 - [x] `app/stubs.py`, `app/fixtures/trace.json`, `app/wiring.py` (single swap point for real vs stub).
