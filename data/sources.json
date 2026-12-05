@@ -1,0 +1,22 @@
+{
+  "cloud_contract.md": {
+    "trust": "verified",
+    "kind": "contract"
+  },
+  "equipment_contract.md": {
+    "trust": "verified",
+    "kind": "contract"
+  },
+  "logistics_contract.md": {
+    "trust": "verified",
+    "kind": "contract"
+  },
+  "marketing_contract.md": {
+    "trust": "verified",
+    "kind": "contract"
+  },
+  "software_contract.md": {
+    "trust": "verified",
+    "kind": "contract"
+  }
+}

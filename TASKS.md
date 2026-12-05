@@ -30,6 +30,8 @@ Owns `engine.py`, `service.py`, `data/seed.json`, `data/requirements.json`. Depe
 - [x] Tests per the Engine acceptance criteria; existing 5 tests stay green.
 - [x] Stretch: record scenario changes in an audit table (`scenario_audit`, `CashPilotService.scenario_history()`).
 - Notes: scenarios are `baseline`, `payroll_run` (obligation $4,000), `customer_receipt` (+$6,000 cash, applied once). `payroll_run` is rejected with a `ValidationError` once cash after execution cannot protect it ($11,650 < reserve + $4,000), so demo step 5 should apply it before executing; after executing use `customer_receipt` to replan (pays EQUIP-001). `CashPilotService(db_path=":memory:")` is thread-safe (lock + `check_same_thread=False`).
+- [x] Source-trust policy: `data/sources.json` registry (5 contracts verified; unlisted, missing, or corrupt registry => unverified, fail closed); `CashEngine(trust_path=...)`; `Requirement.corroborated_by`; unverified uncorroborated requirements are neutralized (score 0, face amount, deferred with reason `unverified source: ...`); `validate_plan`/`execute_plan` reject payments for unverified invoices; `trust` in `list_documents`, PlanView payments and `explain_plan` discounts. Tests: `tests/test_engine_trust.py`, `tests/test_service_trust.py` (includes the payroll_run-before / customer_receipt-after demo sequence).
+- Note: `tests/test_app_stubs.py::test_stubs_satisfy_protocols_and_are_json_safe` fails on `integration/mvp` because the Frontend stub lacks `explain_plan`; not an Engine file.
 
 ### Stream 2 — AI Agent Intelligence (`ws/agent`)
 Owns `src/cashpilot/agent/`, `data/documents/`. Depends on the frozen `ReadOnlyTools` and `Requirement` only.

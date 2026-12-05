@@ -56,7 +56,7 @@ def test_tool_shapes(service):
     assert policy["rules"] and all(isinstance(r, str) for r in policy["rules"])
     docs = service.list_documents()
     assert len(docs) == 5
-    assert {"document_id": "cloud_contract.md", "title": "Cloud infrastructure agreement (synthetic)"} in docs
+    assert {"document_id": "cloud_contract.md", "title": "Cloud infrastructure agreement (synthetic)", "trust": "verified"} in docs
     doc = service.read_document("software_contract.md")
     assert set(doc) == {"document_id", "text"} and "5% discount" in doc["text"]
     assert service.get_ledger() == []
