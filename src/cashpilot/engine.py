@@ -62,8 +62,8 @@ def _document_money(text: str, pattern: str) -> int:
 
 
 class CashEngine:
-    def __init__(self, db_path: str | Path, documents_dir: Path = DATA_DIR / "documents"):
-        self.db = sqlite3.connect(str(db_path), isolation_level=None)
+    def __init__(self, db_path: str | Path, documents_dir: Path = DATA_DIR / "documents", check_same_thread: bool = True):
+        self.db = sqlite3.connect(str(db_path), isolation_level=None, check_same_thread=check_same_thread)
         self.db.row_factory = sqlite3.Row
         self.documents_dir = documents_dir
         self.db.executescript("""
@@ -87,6 +87,11 @@ class CashEngine:
                 amount_cents INTEGER NOT NULL CHECK(amount_cents>0),
                 balance_after_cents INTEGER NOT NULL CHECK(balance_after_cents>=0),
                 sandbox INTEGER NOT NULL CHECK(sandbox=1)
+            );
+            CREATE TABLE IF NOT EXISTS scenario_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                obligation_before_cents INTEGER NOT NULL, obligation_after_cents INTEGER NOT NULL,
+                cash_delta_cents INTEGER NOT NULL, cash_after_cents INTEGER NOT NULL
             );
         """)
 
@@ -131,6 +136,32 @@ class CashEngine:
         if state["cash_cents"] < state["reserve_cents"] + amount:
             raise ValidationError("obligation would breach protected cash")
         self.db.execute("UPDATE state SET upcoming_obligation_cents=? WHERE id=1", (amount,))
+
+    def apply_scenario(self, name: str, obligation_cents: int, cash_delta_cents: int = 0) -> dict:
+        """Atomically set the upcoming obligation, add sandbox cash, and audit the change."""
+        amount = _money(obligation_cents, "upcoming obligation")
+        delta = _money(cash_delta_cents, "cash delta")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            state = self.state()
+            cash = state["cash_cents"] + delta
+            if cash < state["reserve_cents"] + amount:
+                raise ValidationError("obligation would breach protected cash")
+            self.db.execute("UPDATE state SET upcoming_obligation_cents=?, cash_cents=? WHERE id=1", (amount, cash))
+            self.db.execute("INSERT INTO scenario_audit(name,obligation_before_cents,obligation_after_cents,cash_delta_cents,cash_after_cents) VALUES (?,?,?,?,?)",
+                            (name, state["upcoming_obligation_cents"], amount, delta, cash))
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+        return self.state()
+
+    def scenario_audit(self) -> list[dict]:
+        return [dict(row) for row in self.db.execute("SELECT * FROM scenario_audit ORDER BY id")]
+
+    def candidates(self, requirements: list[Requirement]) -> list[tuple[str, int, int]]:
+        """Per outstanding invoice: (invoice_id, payment amount, documented avoidable cost)."""
+        return self._candidates(requirements)
 
     def _candidate(self, invoice: dict, requirement: Requirement, as_of: str) -> tuple[int, int]:
         if requirement.invoice_id != invoice["id"]:
