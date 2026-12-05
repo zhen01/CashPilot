@@ -16,6 +16,7 @@ import re
 import threading
 import uuid
 
+from . import cashflow
 from .audit import AuditStore, canonical as canonical_json, sha256_hex
 from .contracts import READ_ONLY_TOOL_NAMES, ReadOnlyTools
 from .engine import DATA_DIR, CashEngine, Plan, Requirement, ValidationError, solve_selection
@@ -420,6 +421,24 @@ class CashPilotService:
     def _build_plan(self, requirements, defer_invalid: bool = False):
         if not isinstance(requirements, (list, tuple)) or not all(isinstance(r, Requirement) for r in requirements):
             raise ValidationError("requirements must be a list of Requirement")
+        findings, blocked = self._classify_requirements(requirements, defer_invalid)
+        reqs = tuple(r for r in requirements if r.invoice_id not in blocked)
+        exclude = frozenset(blocked)
+        try:
+            plan = self.engine.plan(list(reqs), exclude)
+            candidates = {c[0]: c for c in self.engine.candidates(list(reqs), exclude)}
+        except ValidationError:
+            raise
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValidationError(f"unsupported requirement: {exc}") from exc
+        state = self.engine.state()
+        invoices = self.engine.outstanding()
+        plan_id = self._plan_id(state, plan, reqs, exclude)
+        view = self._view(plan_id, plan, reqs, state, invoices, candidates, blocked)
+        return plan_id, plan, reqs, state, invoices, candidates, view, blocked, findings
+
+    def _classify_requirements(self, requirements, defer_invalid: bool) -> tuple[list[JsonDict], dict[str, list[JsonDict]]]:
+        """Document findings plus requirement-level findings; returns (all findings, blocking findings per invoice)."""
         findings = self.document_findings()
         blocked: dict[str, list[JsonDict]] = {}
         for finding in findings:
@@ -436,20 +455,7 @@ class CashPilotService:
                 if finding["code"] == "outdated_document" or defer_invalid:
                     findings.append(finding)
                     blocked.setdefault(r.invoice_id, []).append(finding)
-        reqs = tuple(r for r in requirements if r.invoice_id not in blocked)
-        exclude = frozenset(blocked)
-        try:
-            plan = self.engine.plan(list(reqs), exclude)
-            candidates = {c[0]: c for c in self.engine.candidates(list(reqs), exclude)}
-        except ValidationError:
-            raise
-        except (ValueError, TypeError, AttributeError) as exc:
-            raise ValidationError(f"unsupported requirement: {exc}") from exc
-        state = self.engine.state()
-        invoices = self.engine.outstanding()
-        plan_id = self._plan_id(state, plan, reqs, exclude)
-        view = self._view(plan_id, plan, reqs, state, invoices, candidates, blocked)
-        return plan_id, plan, reqs, state, invoices, candidates, view, blocked, findings
+        return findings, blocked
 
     def _requirement_finding(self, requirement: Requirement, message: str) -> JsonDict:
         """Classify a failed requirement as outdated_document (cites a superseded version) or unsupported_claim."""
@@ -795,6 +801,81 @@ class CashPilotService:
                      "payment_ids": [row["id"] for row in rows]},
             validation={"checks": [{"name": n, "passed": bool(ok), "detail": d} for n, ok, d in checks], "passed": passed},
             status="ok" if passed else "failed", error_code=None if passed else "reconciliation_failed")
+
+    # ----- advisory multi-period cashflow -----
+
+    def _cashflow_context(self, requirements, defer_invalid: bool) -> cashflow.CashflowContext:
+        if not isinstance(requirements, (list, tuple)) or not all(isinstance(r, Requirement) for r in requirements):
+            raise ValidationError("requirements must be a list of Requirement")
+        assumptions = cashflow.load_assumptions(self._data_dir / "cashflow_week.json")
+        with self._lock:
+            findings, blocked = self._classify_requirements(requirements, defer_invalid)
+            reqs = [r for r in requirements if r.invoice_id not in blocked]
+            exclude = frozenset(blocked)
+            candidates = {c[0]: c for c in self.engine.candidates(reqs, exclude)}
+            by_req = {r.invoice_id: r for r in reqs}
+            state = self.engine.state()
+            invoices, excluded = [], []
+            for row in self.engine.outstanding():
+                iid = row["id"]
+                if iid in blocked:
+                    found = sorted(blocked[iid], key=lambda f: _BLOCKING_ORDER.index(f["code"]) if f["code"] in _BLOCKING_ORDER else 99)
+                    excluded.append({"invoice_id": iid, "vendor": row["vendor"], "face_cents": row["face_cents"], "code": found[0]["code"],
+                                     "reason": "needs review: " + "; ".join(dict.fromkeys(f["detail"] for f in found))})
+                    continue
+                req = by_req[iid]
+                trust = self.engine.trust_of(req)
+                if trust == "unverified":
+                    excluded.append({"invoice_id": iid, "vendor": row["vendor"], "face_cents": row["face_cents"], "code": "unverified_source",
+                                     "reason": f"unverified source: {req.document_id} is not verified or corroborated; its terms are ignored"})
+                    continue
+                invoices.append(cashflow.CashflowInvoice(
+                    invoice_id=iid, vendor=row["vendor"], face_cents=row["face_cents"], due_date=req.due_date,
+                    discount_percent=req.discount_percent, discount_deadline=req.discount_deadline,
+                    late_fee_cents=req.late_fee_cents, operational_loss_cents=req.operational_loss_cents, trust=trust,
+                    engine_amount_cents=candidates[iid][1], engine_score_cents=candidates[iid][2]))
+            return cashflow.CashflowContext(
+                as_of=state["as_of"], opening_cash_cents=state["cash_cents"], reserve_cents=state["reserve_cents"],
+                protected_obligation_cents=state["upcoming_obligation_cents"], invoices=tuple(invoices),
+                excluded=tuple(excluded), assumptions=assumptions)
+
+    def cashflow_plan(self, requirements: list[Requirement], mode: str = "robust", *, defer_invalid: bool = True) -> JsonDict:
+        """Advisory 7-day payment schedule (never authorizes or executes). `mode`: robust | optimistic | base | stress."""
+        ctx = self._cashflow_context(requirements, defer_invalid)
+        result = cashflow.plan(ctx, mode)
+        single = self._single_period_reference(requirements, ctx, defer_invalid)
+        recommended = result["recommended"]
+        scheduled = {r["invoice_id"]: r for r in recommended["schedule"]}
+        differences = []
+        for iid, row in single["day0_schedule"].items():
+            if iid not in scheduled:
+                differences.append(f"{iid}: the single-period plan pays it today but the {mode} schedule does not pay it within the horizon")
+            elif scheduled[iid]["day"] != 0:
+                differences.append(f"{iid}: the single-period plan pays it today; the {mode} schedule pays it on {scheduled[iid]['date']}")
+        for iid, row in scheduled.items():
+            if iid not in single["day0_schedule"]:
+                differences.append(f"{iid}: scheduled on {row['date']} but not in the single-period plan")
+        return result | {"single_period_reference": single["summary"] | {"differences": differences}}
+
+    def cashflow_compare(self, requirements: list[Requirement], *, defer_invalid: bool = True) -> JsonDict:
+        """Advisory comparison of pay-now-greedy, earliest-due-first and robust-MILP across the three scenarios."""
+        ctx = self._cashflow_context(requirements, defer_invalid)
+        return cashflow.compare(ctx) | {"single_period_reference": self._single_period_reference(requirements, ctx, defer_invalid)["summary"]}
+
+    def _single_period_reference(self, requirements, ctx: cashflow.CashflowContext, defer_invalid: bool) -> JsonDict:
+        """What today's single-period plan would do if all of it were paid on day 0, checked against every scenario."""
+        with self._lock:
+            findings, blocked = self._classify_requirements(requirements, defer_invalid)
+            reqs = [r for r in requirements if r.invoice_id not in blocked]
+            plan = self.engine.plan(reqs, frozenset(blocked))
+        schedule = [{"invoice_id": iid, "day": 0} for iid, _ in plan.payments if iid in {i.invoice_id for i in ctx.invoices}]
+        check = cashflow.validate_schedule(ctx, schedule)
+        return {"day0_schedule": {s["invoice_id"]: s for s in schedule},
+                "summary": {"selected": [s["invoice_id"] for s in schedule], "total_cents": plan.total_cents,
+                            "estimated_avoided_cost_cents": plan.estimated_avoided_cost_cents,
+                            "feasible_in_all_scenarios": check["feasible_in_all_scenarios"],
+                            "violating_scenarios": check["violating_scenarios"],
+                            "violations": check["violations"], "note": "single-period plan evaluated as if paid entirely on day 0"}}
 
     # ----- treasury: business-event mutations, fingerprints, invalidation (contracts.Treasury) -----
 
