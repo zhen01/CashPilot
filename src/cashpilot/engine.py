@@ -30,6 +30,7 @@ class Requirement:
     operational_loss_cents: int
     discount_percent: int
     discount_deadline: str | None
+    corroborated_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,28 @@ def load_requirements(path: Path = DATA_DIR / "requirements.json") -> list[Requi
     return [Requirement(**item) for item in json.loads(path.read_text())]
 
 
+def _load_trust(path: Path | None) -> dict[str, str]:
+    """Reviewed source registry. Missing, corrupt, or malformed entries fail closed (unverified)."""
+    try:
+        data = json.loads(Path(path).read_text()) if path else {}
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {name: "verified" for name, entry in data.items()
+            if isinstance(name, str) and isinstance(entry, dict) and entry.get("trust") == "verified"}
+
+
+def _terms(text: str) -> tuple:
+    """Due date, late fee, operational loss, and discount terms as the engine parses them."""
+    due = re.search(r"is due (\d{4}-\d{2}-\d{2})", text)
+    discount = re.search(r"Payment by (\d{4}-\d{2}-\d{2}) receives a (\d+)% discount", text)
+    return (due.group(1) if due else None,
+            _document_money(text, r"Late payment incurs a \$([\d,]+) fee"),
+            _document_money(text, r"estimated to (?:cause|cost) \$([\d,]+)"),
+            (discount.group(1), int(discount.group(2))) if discount else (None, 0))
+
+
 def _money(value: object, name: str) -> int:
     if type(value) is not int or value < 0:
         raise ValidationError(f"{name} must be nonnegative integer cents")
@@ -62,8 +85,10 @@ def _document_money(text: str, pattern: str) -> int:
 
 
 class CashEngine:
-    def __init__(self, db_path: str | Path, documents_dir: Path = DATA_DIR / "documents"):
-        self.db = sqlite3.connect(str(db_path), isolation_level=None)
+    def __init__(self, db_path: str | Path, documents_dir: Path = DATA_DIR / "documents", check_same_thread: bool = True,
+                 trust_path: Path | None = DATA_DIR / "sources.json"):
+        self.trust = _load_trust(trust_path)
+        self.db = sqlite3.connect(str(db_path), isolation_level=None, check_same_thread=check_same_thread)
         self.db.row_factory = sqlite3.Row
         self.documents_dir = documents_dir
         self.db.executescript("""
@@ -87,6 +112,11 @@ class CashEngine:
                 amount_cents INTEGER NOT NULL CHECK(amount_cents>0),
                 balance_after_cents INTEGER NOT NULL CHECK(balance_after_cents>=0),
                 sandbox INTEGER NOT NULL CHECK(sandbox=1)
+            );
+            CREATE TABLE IF NOT EXISTS scenario_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                obligation_before_cents INTEGER NOT NULL, obligation_after_cents INTEGER NOT NULL,
+                cash_delta_cents INTEGER NOT NULL, cash_after_cents INTEGER NOT NULL
             );
         """)
 
@@ -132,6 +162,55 @@ class CashEngine:
             raise ValidationError("obligation would breach protected cash")
         self.db.execute("UPDATE state SET upcoming_obligation_cents=? WHERE id=1", (amount,))
 
+    def apply_scenario(self, name: str, obligation_cents: int, cash_delta_cents: int = 0) -> dict:
+        """Atomically set the upcoming obligation, add sandbox cash, and audit the change."""
+        amount = _money(obligation_cents, "upcoming obligation")
+        delta = _money(cash_delta_cents, "cash delta")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            state = self.state()
+            cash = state["cash_cents"] + delta
+            if cash < state["reserve_cents"] + amount:
+                raise ValidationError("obligation would breach protected cash")
+            self.db.execute("UPDATE state SET upcoming_obligation_cents=?, cash_cents=? WHERE id=1", (amount, cash))
+            self.db.execute("INSERT INTO scenario_audit(name,obligation_before_cents,obligation_after_cents,cash_delta_cents,cash_after_cents) VALUES (?,?,?,?,?)",
+                            (name, state["upcoming_obligation_cents"], amount, delta, cash))
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+        return self.state()
+
+    def scenario_audit(self) -> list[dict]:
+        return [dict(row) for row in self.db.execute("SELECT * FROM scenario_audit ORDER BY id")]
+
+    def document_trust(self, document_id: str) -> str:
+        """'verified' only for documents in the reviewed registry; everything else is 'unverified'."""
+        return "verified" if self.trust.get(document_id) == "verified" else "unverified"
+
+    def trust_of(self, requirement: Requirement) -> str:
+        """'verified', 'corroborated', or 'unverified' (the claim is then neutralized)."""
+        if self.document_trust(requirement.document_id) == "verified":
+            return "verified"
+        other = requirement.corroborated_by
+        if not isinstance(other, str) or other == requirement.document_id or Path(other).name != other \
+                or self.document_trust(other) != "verified":
+            return "unverified"
+        path = self.documents_dir / other
+        try:
+            text = path.read_text() if path.is_file() else ""
+        except OSError:
+            return "unverified"
+        claimed = (requirement.due_date, requirement.late_fee_cents, requirement.operational_loss_cents,
+                   (requirement.discount_deadline, requirement.discount_percent) if requirement.discount_percent else (None, 0))
+        if requirement.invoice_id in text and _terms(text) == claimed:
+            return "corroborated"
+        return "unverified"
+
+    def candidates(self, requirements: list[Requirement]) -> list[tuple[str, int, int]]:
+        """Per outstanding invoice: (invoice_id, payment amount, documented avoidable cost)."""
+        return self._candidates(requirements)
+
     def _candidate(self, invoice: dict, requirement: Requirement, as_of: str) -> tuple[int, int]:
         if requirement.invoice_id != invoice["id"]:
             raise ValidationError("requirement invoice does not match")
@@ -162,6 +241,9 @@ class CashEngine:
         documented_discount = (discount_match.group(1), int(discount_match.group(2))) if discount_match else (None, 0)
         if documented_discount != (requirement.discount_deadline, percent):
             raise ValidationError("discount does not match evidence")
+        if self.trust_of(requirement) == "unverified":
+            # Neutralized: an unreviewed source cannot raise priority or lower the amount.
+            return invoice["face_cents"], 0
         discount = invoice["face_cents"] * percent // 100 if requirement.discount_deadline and as_of <= requirement.discount_deadline else 0
         amount = invoice["face_cents"] - discount
         if amount <= 0:
@@ -213,6 +295,7 @@ class CashEngine:
             state["as_of"], state["cash_cents"], state["reserve_cents"], state["upcoming_obligation_cents"]):
             raise ValidationError("plan uses stale financial state")
         candidates = {key: (amount, score) for key, amount, score in self._candidates(requirements)}
+        by_req = {r.invoice_id: r for r in requirements}
         seen = set()
         total = score_total = 0
         for invoice_id, amount in plan.payments:
@@ -220,6 +303,8 @@ class CashEngine:
                 raise ValidationError("duplicate or unknown invoice in plan")
             seen.add(invoice_id)
             expected, score = candidates[invoice_id]
+            if self.trust_of(by_req[invoice_id]) == "unverified":
+                raise ValidationError(f"unverified source: payment for {invoice_id} is not authorized")
             if type(amount) is not int or amount != expected or amount > state["max_single_payment_cents"]:
                 raise ValidationError("unauthorized payment amount")
             total += amount
