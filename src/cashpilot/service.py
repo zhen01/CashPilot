@@ -260,6 +260,52 @@ class CashPilotService:
             "estimated_avoided_cost_cents": plan.estimated_avoided_cost_cents,
         }
 
+    def explain_plan(self, plan_id: str) -> JsonDict:
+        """Reconcile a plan's total against face value and label where each fact comes from.
+
+        Not part of the shared protocol; a read-only helper for the UI.
+        """
+        with self._lock:
+            record = self._plans.get(plan_id) if isinstance(plan_id, str) else None
+            if record is None:
+                raise ValidationError("unknown plan_id; create a new plan")
+            plan, reqs, _ = record
+            by_req = {r.invoice_id: r for r in reqs}
+            face = {i["id"]: i["face_cents"] for i in self.engine.outstanding()}
+            if any(invoice_id not in face for invoice_id, _ in plan.payments):
+                raise ValidationError("plan is stale: invoices were paid since it was created")
+        face_total = sum(face[invoice_id] for invoice_id, _ in plan.payments)
+        discounts = []
+        for invoice_id, amount in plan.payments:
+            if face[invoice_id] != amount:
+                req = by_req[invoice_id]
+                discounts.append({
+                    "invoice_id": invoice_id, "discount_cents": face[invoice_id] - amount,
+                    "percent": req.discount_percent, "deadline": req.discount_deadline,
+                    "document_id": req.document_id, "evidence": req.evidence,
+                })
+        discount_total = face_total - plan.total_cents
+        paid = ", ".join(i for i, _ in plan.payments) or "no invoices"
+        parts = [f"The selected invoices ({paid}) have a combined face value of {_usd(face_total)}."]
+        for d in discounts:
+            parts.append(f"{d['invoice_id']} is paid on {plan.as_of}, on or before its {d['deadline']} discount deadline, "
+                         f"so the documented {d['percent']}% discount ({_usd(d['discount_cents'])}) applies.")
+        parts.append(f"The sandbox payment total is therefore {_usd(plan.total_cents)}.")
+        return {
+            "plan_id": plan_id,
+            "face_total_cents": face_total,
+            "discount_total_cents": discount_total,
+            "total_cents": plan.total_cents,
+            "discounts": discounts,
+            "summary": " ".join(parts),
+            "provenance": {
+                "business_findings": "Due dates, fees, losses and discounts are proposed by the agent (LLM or offline replay) "
+                                     "and accepted only when quoted verbatim from a source document.",
+                "decisions": "Which invoices are paid, the payment amounts, and the totals are computed by the deterministic "
+                             "MILP engine and independently validated; no LLM output sets an amount.",
+            },
+        }
+
     def execute(self, plan_id: str, run_key: str) -> JsonDict:
         if not isinstance(run_key, str) or not run_key:
             raise ValidationError("run key is required")
