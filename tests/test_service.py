@@ -55,7 +55,8 @@ def test_tool_shapes(service):
     assert policy["sandbox_only"] is True and policy["whole_invoices_only"] is True
     assert policy["rules"] and all(isinstance(r, str) for r in policy["rules"])
     docs = service.list_documents()
-    assert len(docs) == 5
+    assert len(docs) == 6
+    assert {"document_id": "vendor_notice.md", "title": "Vendor notice (synthetic email, unverified)", "trust": "unverified"} in docs
     assert {"document_id": "cloud_contract.md", "title": "Cloud infrastructure agreement (synthetic)", "trust": "verified"} in docs
     doc = service.read_document("software_contract.md")
     assert set(doc) == {"document_id", "text"} and "5% discount" in doc["text"]
@@ -94,7 +95,7 @@ def test_read_document_rejects_symlink_escape(tmp_path):
 def test_search_documents_case_insensitive_sentences(service):
     hits = service.search_documents("LATE PAYMENT INCURS")
     assert {h["document_id"] for h in hits} == {
-        "equipment_contract.md", "logistics_contract.md", "marketing_contract.md", "software_contract.md"}
+        "equipment_contract.md", "logistics_contract.md", "marketing_contract.md", "software_contract.md", "vendor_notice.md"}
     assert {"document_id": "logistics_contract.md", "excerpt": "Late payment incurs a $900 fee."} in hits
     assert service.search_documents("zzz-no-match") == []
     assert service.search_documents("") == []
