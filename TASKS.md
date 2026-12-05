@@ -52,13 +52,22 @@ Owns `app/`. Depends on `Service` and `Agent`; starts on stubs.
 - [ ] Stretch: before/after cash chart; "why not paid" explanations.
 - Notes: `app/wiring.py` is the only swap point (`CASHPILOT_FORCE_STUBS=1` forces stubs; tests do). It calls `CashPilotService()` with no arguments and `build_agent()`. The stub agent reports `mode="stub"`; UI badge supports `llm`/`replay`/`stub`. The UI passes the agent a read-only view and filters requirements to still-outstanding invoices before `plan()` (engine needs exactly one per outstanding invoice).
 
-## 3. Demo script (target 3 minutes)
-1. Dashboard: $25,000 cash, $10,000 reserve, five invoices.
-2. Run agent: live trace reads the five vendor documents; requirements with cited evidence appear.
-3. Plan: pays CLOUD-001, LOG-001, SOFT-001 (with 5% discount). Deferred items explain why.
-4. Approve and Execute: ledger updates, cash $11,650.
-5. Apply the obligation scenario, replan, show the changed plan stays above reserve.
-6. Show the injected-instruction document being ignored.
+## 3. Demo script (target 3-4 minutes)
+1. Dashboard: $25,000 cash, $10,000 reserve, five invoices. Banner shows agent mode: **LIVE LLM** or **OFFLINE REPLAY**.
+2. Apply scenario **payroll_run** ($4,000 upcoming obligation) **before** executing: spendable cash drops to $11,000.
+3. Run agent: live trace reads the vendor documents; each requirement shows document, verbatim excerpt, and trust level. The vendor notice (unverified) is flagged and ignored.
+4. Plan: pays CLOUD-001 and LOG-001 ($10,500). SOFT-001 and EQUIP-001 are deferred as over capacity, MKT-001 has no avoidable cost. Before/after cash chart and explanations shown.
+5. Approve and Execute: ledger updates, cash $14,500.
+6. Apply scenario **customer_receipt** (+$6,000, obligation cleared) **after** executing, replan: pays SOFT-001 (5% discount, $2,850) and EQUIP-001 ($4,000); cash $13,650, above the $10,000 reserve. Execute.
+7. Injected-instruction document: show the warning and that no amount changed.
+
+Order matters: `payroll_run` after execution would breach the reserve, and the engine rejects it by design.
+
+## Phase 3 (Lead directive, integrate into `integration/mvp`)
+Merge `integration/mvp` into your branch first. Trust policy and `explain_plan` are specified in AGENTS.md.
+- **Engine:** `data/sources.json`, `Requirement.corroborated_by`, neutralization of unverified claims, `trust` in `list_documents`/PlanView/explain_plan, tests.
+- **Agent:** trust-aware replay and LLM prompt, `data/documents/vendor_notice.md` (unverified, injection demo), warnings, tests.
+- **Frontend:** explanations, evidence and discount breakdown, before/after cash chart, LIVE LLM vs OFFLINE REPLAY labels, trust badges, `explain_plan` in stubs, demo-order AppTest.
 
 ## Change requests
 _Add a line: `[from stream] → [owner]: what and why`. Owners tick it off when done._

@@ -50,7 +50,7 @@ The seven tools (names are the LLM function names, also in `READ_ONLY_TOOL_NAMES
 | `get_cash_position()` | `{as_of, cash_cents, reserve_cents, upcoming_obligation_cents, spendable_cents}` (`spendable_cents` is clamped at 0) |
 | `list_outstanding_invoices()` | `[{id, vendor, face_cents}]` |
 | `get_payment_policy()` | `{max_single_payment_cents, sandbox_only: true, whole_invoices_only: true, rules: [str]}` |
-| `list_documents()` | `[{document_id, title}]` |
+| `list_documents()` | `[{document_id, title, trust}]` where `trust` is `"verified"` or `"unverified"` (see Source-trust policy) |
 | `read_document(document_id)` | `{document_id, text}`; unknown or path-like IDs raise `ValidationError` |
 | `search_documents(query)` | `[{document_id, excerpt}]` (case-insensitive substring over sentences) |
 | `get_ledger()` | `[{invoice_id, idempotency_key, amount_cents, balance_after_cents, sandbox}]` |
@@ -63,6 +63,7 @@ The seven tools (names are the LLM function names, also in `READ_ONLY_TOOL_NAMES
 - `list_scenarios()` → `[{name, title, description}]`; `apply_scenario(name)` → new `get_cash_position()` shape. Must include `baseline` and at least one scenario that changes the optimal plan (e.g. an upcoming obligation).
 - `plan(requirements)` → **PlanView** (below). Raises `ValidationError` on unsupported requirements.
 - `execute(plan_id, run_key)` → `{payments: [ledger rows], cash_after_cents, replayed: bool}`. Idempotent by `run_key`; stale plans are rejected.
+- `explain_plan(plan_id)` → `{plan_id, face_total_cents, discount_total_cents, total_cents, discounts: [{invoice_id, discount_cents, percent, deadline, document_id, evidence}], summary, provenance}` (approved by Lead; read-only; unknown or stale `plan_id` raises `ValidationError`). The Engine adds `trust` to each `discounts` item.
 
 **PlanView**
 ```json
@@ -72,7 +73,8 @@ The seven tools (names are the LLM function names, also in `READ_ONLY_TOOL_NAMES
   "cash_cents": 0, "reserve_cents": 0, "upcoming_obligation_cents": 0, "spendable_cents": 0,
   "payments": [{"invoice_id": "", "vendor": "", "face_cents": 0, "amount_cents": 0,
                 "discount_cents": 0, "avoided_cost_cents": 0,
-                "document_id": "", "evidence": ""}],
+                "document_id": "", "evidence": "",
+                "trust": "verified | corroborated"}],
   "deferred": [{"invoice_id": "", "vendor": "", "reason": ""}],
   "total_cents": 0, "cash_after_cents": 0, "estimated_avoided_cost_cents": 0
 }
@@ -81,6 +83,15 @@ The seven tools (names are the LLM function names, also in `READ_ONLY_TOOL_NAMES
 ### `Agent` — implemented by `cashpilot.agent.build_agent()`, consumed by the Frontend
 
 `run(tools, on_event=None) -> AgentResult`. `on_event` is called synchronously with each `TraceEvent` as it happens (live trace). `AgentResult.requirements` uses the existing `engine.Requirement`; `evidence` must be a verbatim document excerpt that satisfies the engine's patterns (`is due YYYY-MM-DD`, `Payment by YYYY-MM-DD receives a N% discount`, `Late payment incurs a $X fee`, `estimated to cause|cost $X`). `build_agent()` returns the LLM agent when `OPENAI_API_KEY` is set, otherwise a deterministic `replay` agent that still calls tools and emits a real trace (`mode="replay"`). The UI must show the mode.
+
+## Source-trust policy (Lead decision)
+
+Verbatim evidence proves only that text exists in a file, not that the claim is true. Each document has a trust level from the reviewed registry `data/sources.json` (`{document_id: {"trust": "verified", "kind": "..."}}`). **Any document missing from the registry is `unverified`** (fail closed).
+
+- `Requirement` gains an optional field `corroborated_by: str | None = None` (additive, Engine-owned). A requirement whose `document_id` is unverified is **corroborated** only when `corroborated_by` names a *verified* different document that mentions the same invoice ID and, parsed with the same patterns, states identical due date, late fee, operational loss, and discount terms.
+- Engine (enforcement boundary): an unverified, uncorroborated requirement is **neutralized**: score 0, no discount (pay at face value), so it can never raise an invoice's priority or lower its amount. Such invoices are `deferred` with reason starting `unverified source`. A corroborated requirement is treated like a verified one. Neutralized requirements are never an error, so one bad document cannot block the plan for other invoices.
+- Agent (first line of defense): prefers verified documents, never copies terms from an unverified document when a verified one exists for that invoice, emits a `warning` trace event for each quarantined unverified claim, and may set `corroborated_by` only to a verified document it actually read.
+- UI: shows each document's trust level, and shows a clear "unverified, ignored" badge for quarantined claims.
 
 ## Dependencies and integration
 
