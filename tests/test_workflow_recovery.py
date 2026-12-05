@@ -150,9 +150,12 @@ def test_crash_before_payment_fails_safely_and_retry_pays_exactly_once(svc, stor
     failed = restarted.get_workflow(view["workflow_id"])
     assert failed["state"] == "failed" and failed["error"]["code"] == "execution_interrupted"
     assert svc.get_ledger() == [] and cash(svc) == start  # nothing is executed automatically
-    done = restarted.retry(view["workflow_id"])  # approval is still valid in the surviving service: idempotent re-execute
+    replanned = restarted.retry(view["workflow_id"])  # the failure revoked the approval: re-plan, then approve again
+    assert replanned["state"] == "awaiting_authorization" and svc.get_ledger() == []
+    restarted.approve(view["workflow_id"], "alice")
+    done = restarted.execute(view["workflow_id"])
     assert done["state"] == "completed" and len(svc.get_ledger()) == 3 and cash(svc) == start - 1_335_000
-    assert_history_matches_audit(svc, done)
+    assert_history_matches_audit(svc, restarted.get_workflow(view["workflow_id"]))
 
 
 def test_event_interrupted_before_its_mutation_is_not_reapplied(svc, store, monkeypatch):

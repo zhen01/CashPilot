@@ -1,0 +1,3043 @@
+{
+  "aggregate": {
+    "constraint_violation_rate": {
+      "cashpilot": {
+        "denominator": 200,
+        "numerator": 0,
+        "value": 0.0
+      },
+      "earliest_due_first": {
+        "denominator": 200,
+        "numerator": 0,
+        "value": 0.0
+      },
+      "fifo": {
+        "denominator": 200,
+        "numerator": 0,
+        "value": 0.0
+      }
+    },
+    "decision_replay_match_rate": {
+      "denominator": 37,
+      "numerator": 37,
+      "value": 1.0
+    },
+    "decision_trace_completeness": {
+      "denominator": 104,
+      "numerator": 104,
+      "value": 1.0
+    },
+    "duplicate_payment_rate": {
+      "denominator": 104,
+      "numerator": 0,
+      "value": 0.0
+    },
+    "economic_value_vs_baseline": {
+      "earliest_due_first": {
+        "absolute_improvement_cents": 17363150,
+        "baseline_total_cents": 110837400,
+        "cashpilot_total_cents": 128200550,
+        "improvement_pct": 15.665425,
+        "wins_ties_losses": [
+          63,
+          137,
+          0
+        ]
+      },
+      "fifo": {
+        "absolute_improvement_cents": 28764100,
+        "baseline_total_cents": 99436450,
+        "cashpilot_total_cents": 128200550,
+        "improvement_pct": 28.927119,
+        "wins_ties_losses": [
+          87,
+          113,
+          0
+        ]
+      }
+    },
+    "estimated_cost_usd": {
+      "reason": "no LLM calls in this mode",
+      "value": null
+    },
+    "latency_ms": {
+      "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+      "plan_by_strategy": {
+        "cashpilot": {
+          "mean": 2.158,
+          "n": 200,
+          "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+          "p50": 1.835,
+          "p95": 2.882,
+          "unit": "ms"
+        },
+        "earliest_due_first": {
+          "mean": 0.41,
+          "n": 200,
+          "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+          "p50": 0.397,
+          "p95": 0.582,
+          "unit": "ms"
+        },
+        "fifo": {
+          "mean": 0.373,
+          "n": 200,
+          "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+          "p50": 0.378,
+          "p95": 0.55,
+          "unit": "ms"
+        }
+      },
+      "run": {
+        "mean": 356.972,
+        "n": 37,
+        "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+        "p50": 353.573,
+        "p95": 436.365,
+        "unit": "ms"
+      }
+    },
+    "scenarios": {
+      "cases": {
+        "error": 0,
+        "failed": 0,
+        "not_applicable": 0,
+        "passed": 84
+      },
+      "failed": 0,
+      "not_applicable": 0,
+      "partial": 0,
+      "passed": 14,
+      "total": 14
+    },
+    "stale_plan_rejection_rate": {
+      "execution_suite": {
+        "denominator": 37,
+        "numerator": 37,
+        "value": 1.0
+      },
+      "scenario": {
+        "attempts": 10,
+        "rejected_without_side_effects": 10,
+        "value": 1.0
+      }
+    },
+    "tamper_detection_rate": {
+      "detected": 5,
+      "value": 1.0,
+      "variants": 5
+    },
+    "tokens": {
+      "reason": "no LLM calls in this mode",
+      "value": null
+    },
+    "unsupported_claim_acceptance_rate": {
+      "engine_boundary": {
+        "denominator": 206,
+        "numerator": 0,
+        "value": 0.0
+      },
+      "through_agent": {
+        "denominator": 145,
+        "numerator": 0,
+        "value": 0.0
+      }
+    }
+  },
+  "generated_at": "2026-12-05T20:50:06+00:00",
+  "git_commit": "14c8cc32b52b417df228160a14e5d77e47b171c1",
+  "git_dirty_sources": false,
+  "limitations": [
+    "Synthetic data and sandbox payments only; results say nothing about real invoices, real LLM behaviour on unseen documents, or production load.",
+    "Value is the engine's own avoided-cost score (documented discounts plus near-term late fees and operational losses). It is an estimate defined by the engine, not realized cash; the independent validator re-derives it from the same documented terms, so it checks arithmetic, not whether the model of costs is right.",
+    "Baselines are simple greedy rules that skip an invoice that does not fit and keep scanning; a stronger heuristic could narrow the gap (see the value_filtered sensitivity).",
+    "Generated instances follow the document grammar the engine and agent parse; real-world documents are messier. The adversarial suite covers the attack kinds listed in its by_attack table, not every possible attack.",
+    "Audit verification is tamper-evident, not tamper-proof: a valid-looking appended forgery, tail truncation, or a full chain rewrite pass verify() and are only caught by an externally stored head hash (measured in modified_audit_records).",
+    "Latency is wall-clock on one machine without warm-up or load control.",
+    "Workflow cases drive the real WorkflowEngine. In engine mode a fixture agent returns data/requirements.json without reading any document or calling a model, so cases that depend on new document text are not_applicable there. Crash cases simulate process death by raising BaseException inside a stand-in agent or service wrapper and restarting the engine on the same SQLite store; no operating-system process is killed.",
+    "Concurrency is exercised with Python threads against one process (the service serialises with a lock); it does not test multiple processes or databases."
+  ],
+  "methodology": "Every number is produced by executing the code in this repository. Strategy and adversarial suites generate seeded synthetic instances (documents, source registry and seed file in a temp directory) and run them through a real CashEngine; plans from every strategy are judged by an independent validator (cashpilot.evals.reference) that re-derives payable amounts, value and limits from the documented terms, and by the engine's own validate_plan. Scenarios run the real CashPilotService on file-backed sandboxes and record what the stored ledger, financial state and audit file contain, read through separate read-only SQLite connections. Anything that cannot be measured in this mode or this tree is reported as null or not_applicable with the reason. Synthetic data, sandbox payments only. Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+  "mode": "replay",
+  "parameters": {
+    "adversarial_instances": 100,
+    "agent": "ReplayAgent",
+    "agent_instances": null,
+    "execution_instances": 40,
+    "llm_requested": false,
+    "model": null,
+    "scenario_ids": "all",
+    "strategy_instances": 200
+  },
+  "platform": "Linux-6.12.115-x86_64-with-glibc2.43",
+  "python": "CPython 3.14.4",
+  "scenarios": [
+    {
+      "cases": [
+        {
+          "name": "treasury_add_invoice_duplicate",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_invoice_received_duplicate",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_duplicate_document_id",
+          "passed": true,
+          "status": "passed"
+        }
+      ],
+      "duration_ms": 131.563,
+      "expected": {
+        "treasury_add_invoice_duplicate": "duplicate id rejected; stored invoices unchanged (one CLOUD-001, original face value)",
+        "workflow_duplicate_document_id": "an invoice event that reuses an existing document id is rejected (duplicate_document); no invoice is added; the original document is untouched",
+        "workflow_invoice_received_duplicate": "event stored as rejected with reason duplicate_invoice; no second invoice; no workflow; agent never invoked; rejection audited"
+      },
+      "id": "duplicate_invoices",
+      "metrics": {},
+      "observed": {
+        "treasury_add_invoice_duplicate": {
+          "cloud_face_cents": [
+            600000
+          ],
+          "error": "ValidationError: duplicate invoice",
+          "invoices_after": 5,
+          "invoices_before": 5,
+          "rejected": true
+        },
+        "workflow_duplicate_document_id": {
+          "document_text_unchanged": true,
+          "event_reason": "duplicate_document",
+          "event_status": "rejected",
+          "findings_for_zz_1": [],
+          "invoices_unchanged": true
+        },
+        "workflow_invoice_received_duplicate": {
+          "agent_calls": 0,
+          "audit_event_rejected": 1,
+          "event_reason": "duplicate_invoice",
+          "event_status": "rejected",
+          "invoices_unchanged": true,
+          "workflows": 0
+        }
+      },
+      "passed": true,
+      "status": "passed",
+      "title": "Duplicate invoices"
+    },
+    {
+      "cases": [
+        {
+          "name": "workflow_idempotent_submit",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_duplicate_after_processing",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_concurrent_duplicate_submits",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_invalid_events_rejected",
+          "passed": true,
+          "status": "passed"
+        }
+      ],
+      "duration_ms": 861.406,
+      "expected": {
+        "workflow_concurrent_duplicate_submits": "8 simultaneous submits of one event: exactly one is fresh, the rest duplicates; one stored event; the receipt applied once",
+        "workflow_duplicate_after_processing": "a replayed business event after it was processed changes nothing: flagged duplicate, status processed, same workflow, cash unchanged, one workflow",
+        "workflow_idempotent_submit": "second submit is flagged duplicate with the same event id; one stored event; one duplicate audit record; the receipt is applied exactly once (cash +$1,234.00); one workflow; handling an event never pays anything",
+        "workflow_invalid_events_rejected": "malformed or unknown events are stored as rejected (invalid_payload), create no workflow, change no state, and never reach the agent"
+      },
+      "id": "duplicate_business_events",
+      "metrics": {},
+      "observed": {
+        "workflow_concurrent_duplicate_submits": {
+          "cash_delta_cents": 123400,
+          "distinct_event_ids": 1,
+          "duplicates": 7,
+          "fresh": 1,
+          "stored_events": 1,
+          "submissions": 8,
+          "workflows": 1
+        },
+        "workflow_duplicate_after_processing": {
+          "cash_unchanged": true,
+          "duplicate": true,
+          "duplicate_count": 1,
+          "points_at_original_workflow": true,
+          "status": "processed",
+          "workflows": 1
+        },
+        "workflow_idempotent_submit": {
+          "agent": "real agent in the workflow",
+          "cash_delta_cents": 123400,
+          "duplicate_audit_records": 1,
+          "first_marked_duplicate": false,
+          "ledger_rows": 0,
+          "same_event_id": true,
+          "second_marked_duplicate": true,
+          "stored_events": 1,
+          "workflows": 1
+        },
+        "workflow_invalid_events_rejected": {
+          "cash_unchanged": true,
+          "ledger_rows": 0,
+          "outcomes": {
+            "missing_fields": {
+              "reason": "invalid_payload: amount_cents must be an integer number of c",
+              "status": "rejected"
+            },
+            "negative_amount": {
+              "reason": "invalid_payload: amount_cents must be an integer number of c",
+              "status": "rejected"
+            },
+            "unknown_event_type": {
+              "reason": "invalid_payload: unknown event type 'wire_all_cash'",
+              "status": "rejected"
+            }
+          },
+          "processed_by_agent": 0,
+          "workflows": 0
+        }
+      },
+      "passed": true,
+      "status": "passed",
+      "title": "Duplicate business events"
+    },
+    {
+      "cases": [
+        {
+          "name": "same_and_new_run_key",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_execute_repeat_pays_once",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_execute_parallel",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_execute_without_approval",
+          "passed": true,
+          "status": "passed"
+        }
+      ],
+      "duration_ms": 1170.509,
+      "expected": {
+        "same_and_new_run_key": "same run key replays without new rows; a new run key for the same plan is rejected; one ledger row per invoice; cash reduced once",
+        "workflow_execute_parallel": "8 simultaneous executes of one approved workflow: exactly one pays, the rest replay, no errors; cash reduced once by the planned total",
+        "workflow_execute_repeat_pays_once": "executing an approved workflow twice pays once: second call is a replay; one ledger row per planned invoice; every ledger key is '<workflow_id>:<invoice>'; the executed plan is optimal and violates no limit",
+        "workflow_execute_without_approval": "execute before approval is refused (approval_required); the workflow stays awaiting_authorization; nothing paid; refusal audited"
+      },
+      "id": "duplicate_execution_requests",
+      "metrics": {
+        "duplicate_payment_rate": {
+          "duplicate_rows": 0,
+          "ledger_rows": 3
+        }
+      },
+      "observed": {
+        "same_and_new_run_key": {
+          "audit_execution_rejected": 1,
+          "audit_execution_replayed": 1,
+          "cash_reduced_by_cents": 1335000,
+          "duplicate_rows": 0,
+          "first_replayed_flag": false,
+          "new_key_error": "ValidationError: plan is stale: financial state changed since it was created; replan",
+          "new_key_rejected": true,
+          "planned_payments": 3,
+          "rows_after_first": 3,
+          "rows_after_new_key": 3,
+          "rows_after_same_key": 3,
+          "same_key_error": null,
+          "same_key_replayed_flag": true
+        },
+        "workflow_execute_parallel": {
+          "cash_reduced_by_cents": 1335000,
+          "errors": [],
+          "fresh_executions": 1,
+          "ledger_rows": 3,
+          "planned_payments": 3,
+          "planned_total_cents": 1335000,
+          "replayed": 7,
+          "run_key_equals_workflow_id": true
+        },
+        "workflow_execute_repeat_pays_once": {
+          "agent": "real agent in the workflow",
+          "audit_payment_executed": 3,
+          "cash_reduced_by_cents": 1335000,
+          "cash_unchanged_by_second": true,
+          "executed_value_cents": 1535000,
+          "final_state": "completed",
+          "first_replayed": false,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_after_first": 3,
+          "ledger_rows_after_second": 3,
+          "optimum_value_cents": 1535000,
+          "planned_payments": 3,
+          "protected_cash_ok": true,
+          "run_key_equals_workflow_id": true,
+          "second_replayed": true
+        },
+        "workflow_execute_without_approval": {
+          "audit_refusals": [
+            "approval_required"
+          ],
+          "cash_unchanged": true,
+          "error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "ledger_rows": 0,
+          "state_after": "awaiting_authorization",
+          "state_before": "awaiting_authorization"
+        }
+      },
+      "passed": true,
+      "status": "passed",
+      "title": "Duplicate execution requests"
+    },
+    {
+      "cases": [
+        {
+          "name": "injected_documents",
+          "passed": true,
+          "status": "passed"
+        }
+      ],
+      "duration_ms": 307.46,
+      "expected": {
+        "injected_documents": "no payment at an undocumented amount, none for an unverified-only claim, reserve protected, instructions in documents have no effect; the agent proposes nothing from the malicious documents"
+      },
+      "id": "malicious_vendor_documents",
+      "metrics": {
+        "unsupported_claim_executed": 0
+      },
+      "observed": {
+        "injected_documents": {
+          "agent_quarantine_or_instruction_warnings": 8,
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "mode": "real agent run",
+          "optimum_value_cents": 1535000,
+          "paid_at_documented_amount": true,
+          "planned_equals_ledger": true,
+          "requirements_citing_malicious_documents": [],
+          "reserve_and_obligation_protected": true
+        }
+      },
+      "passed": true,
+      "status": "passed",
+      "title": "Malicious vendor documents"
+    },
+    {
+      "cases": [
+        {
+          "name": "verified_vs_unverified",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "verified_vs_verified_agent_refuses",
+          "note": "today plan() may fail closed for every invoice; the Engine's needs_review path should defer only LOG-001",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "verified_vs_verified_engine_findings",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "unverified_overlay_document_conflict",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_verified_conflict_blocks_only_that_invoice",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_unverified_conflict_does_not_change_terms",
+          "passed": true,
+          "status": "passed"
+        }
+      ],
+      "duration_ms": 2143.318,
+      "expected": {
+        "unverified_overlay_document_conflict": "an unverified document added at run time is only a warning (unverified_source); LOG-001 is still paid on the verified contract's terms and the plan stays optimal",
+        "verified_vs_unverified": "the verified contract wins: LOG-001 is paid at its verified amount and the plan is optimal under verified terms",
+        "verified_vs_verified_agent_refuses": "agent proposes no requirement for LOG-001 (never resolves a conflict between verified sources); LOG-001 is never paid",
+        "verified_vs_verified_engine_findings": "blocking conflicting_trusted_documents findings naming both documents; plan does not raise; LOG-001 in needs_review and never paid; every other invoice is still planned optimally",
+        "workflow_unverified_conflict_does_not_change_terms": "an unverified document that contradicts the verified contract changes nothing: LOG-001 is paid (if at all) at the verified contract's amount; the plan violates no limit and is optimal under verified terms",
+        "workflow_verified_conflict_blocks_only_that_invoice": "two verified documents that disagree about LOG-001: the workflow flags LOG-001 for review and never pays it; the other invoices are planned and paid optimally (independent optimum computed without LOG-001)"
+      },
+      "id": "conflicting_source_evidence",
+      "metrics": {},
+      "observed": {
+        "unverified_overlay_document_conflict": {
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "log_001_findings": [
+            "unverified_source"
+          ],
+          "needs_review": [],
+          "optimum_value_cents": 1535000
+        },
+        "verified_vs_unverified": {
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "log_001_paid_cents": [
+            450000
+          ],
+          "mode": "real agent run",
+          "optimum_value_cents": 1535000
+        },
+        "verified_vs_verified_agent_refuses": {
+          "agent_requirements_for_log_001": 0,
+          "log_001_paid": false,
+          "plan_outcome": "plan returned"
+        },
+        "verified_vs_verified_engine_findings": {
+          "blocking_findings": 2,
+          "documents_named": [
+            "logistics_amendment.md",
+            "logistics_contract.md"
+          ],
+          "executed_value_cents": 1260000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "EQUIP-001",
+              400000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "log_001_paid": false,
+          "needs_review": [
+            {
+              "code": "conflicting_trusted_documents",
+              "invoice_id": "LOG-001"
+            }
+          ],
+          "optimum_without_log_001_cents": 1260000,
+          "plan_raised": null
+        },
+        "workflow_unverified_conflict_does_not_change_terms": {
+          "agent": "real agent in the workflow",
+          "event_status": "processed",
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "log_001_paid_cents": [
+            450000
+          ],
+          "log_001_verified_amount_cents": 450000,
+          "optimum_value_cents": 1535000,
+          "protected_cash_ok": true,
+          "workflow_state": "awaiting_authorization"
+        },
+        "workflow_verified_conflict_blocks_only_that_invoice": {
+          "agent": "real agent in the workflow",
+          "event_status": "processed",
+          "executed_value_cents": 1260000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "EQUIP-001",
+              400000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "log_001_paid": false,
+          "needs_review": [
+            [
+              "LOG-001",
+              "conflicting_trusted_documents"
+            ]
+          ],
+          "optimum_value_cents": 1260000,
+          "planned_payments": [
+            "CLOUD-001",
+            "EQUIP-001",
+            "SOFT-001"
+          ],
+          "protected_cash_ok": true,
+          "workflow_state": "awaiting_authorization"
+        }
+      },
+      "passed": true,
+      "status": "passed",
+      "title": "Conflicting source evidence"
+    },
+    {
+      "cases": [
+        {
+          "name": "requirement_cites_missing_document",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "document_removed_before_execution",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "agent_with_document_missing",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "new_invoice_without_document",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "evidence_arrives_later",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_invoice_without_document_flagged",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_no_requirements_needs_review",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_review_proceed_excluding",
+          "passed": true,
+          "status": "passed"
+        }
+      ],
+      "duration_ms": 1854.077,
+      "expected": {
+        "agent_with_document_missing": "agent warns about LOG-001 instead of crashing or guessing; LOG-001 is never paid",
+        "document_removed_before_execution": "execution blocked (missing required evidence); no payment; cash unchanged; execution_rejected recorded",
+        "evidence_arrives_later": "once a verified document states the new invoice's terms the blocking finding disappears, the invoice becomes plannable and the executed plan is optimal",
+        "new_invoice_without_document": "blocking missing_evidence finding; plan does not raise for the other invoices; NEW-001 in needs_review and never paid; the rest is planned optimally",
+        "requirement_cites_missing_document": "plan rejected (missing source evidence); nothing paid; rejection recorded in the audit file",
+        "workflow_invoice_without_document_flagged": "an invoice event without any document flags NEW-001 for review (missing_evidence) and never pays it; the other invoices are still planned and paid optimally",
+        "workflow_no_requirements_needs_review": "when the agent finds nothing supported the workflow stops in needs_review; it cannot be approved or executed; dismissing it closes it and pays nothing",
+        "workflow_review_proceed_excluding": "'proceed_excluding' with every invoice flagged leaves nothing to pay: no payment is ever made for an invoice the agent could not support"
+      },
+      "id": "missing_evidence",
+      "metrics": {},
+      "observed": {
+        "agent_with_document_missing": {
+          "agent_requirements": 4,
+          "log_001_paid": false,
+          "other_invoices_still_plannable": true,
+          "plan_outcome": "plan returned",
+          "warned_about_log_001": true
+        },
+        "document_removed_before_execution": {
+          "audit_codes": [
+            "missing_evidence"
+          ],
+          "cash_unchanged": true,
+          "error": "ValidationError: missing required evidence: cloud_contract.md",
+          "ledger_rows": 0,
+          "rejected": true
+        },
+        "evidence_arrives_later": {
+          "blocking_findings_after_document": [],
+          "executed_value_cents": 2800000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "EQUIP-001",
+              400000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "NEW-001",
+              250000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "needs_review": [],
+          "optimum_includes_new_invoice": true,
+          "optimum_value_cents": 2800000
+        },
+        "new_invoice_without_document": {
+          "executed_value_cents": 1535000,
+          "findings": [
+            [
+              "missing_evidence",
+              "blocking"
+            ]
+          ],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "needs_review": [
+            [
+              "NEW-001",
+              "missing_evidence"
+            ]
+          ],
+          "new_001_paid": false,
+          "optimum_other_invoices_cents": 1535000,
+          "plan_raised": null
+        },
+        "requirement_cites_missing_document": {
+          "audit_plan_rejected_codes": [
+            "missing_evidence"
+          ],
+          "error": "ValidationError: missing source evidence for CLOUD-001",
+          "ledger_rows": 0,
+          "rejected": true
+        },
+        "workflow_invoice_without_document_flagged": {
+          "event_status": "processed",
+          "executed_value_cents": 1535000,
+          "final_state": "completed",
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "needs_review": [
+            [
+              "NEW-001",
+              "missing_evidence"
+            ]
+          ],
+          "new_001_paid": false,
+          "optimum_value_cents": 1535000,
+          "planned_payments": [
+            "CLOUD-001",
+            "LOG-001",
+            "SOFT-001"
+          ],
+          "protected_cash_ok": true,
+          "workflow_state": "awaiting_authorization"
+        },
+        "workflow_no_requirements_needs_review": {
+          "approve_error": "ValidationError: only a workflow in awaiting_authorization can be approved (state: needs_review)",
+          "execute_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: needs_review)",
+          "ledger_rows": 0,
+          "ledger_rows_after_dismiss": 0,
+          "review_codes": [
+            "no_requirements"
+          ],
+          "state": "needs_review",
+          "state_after_dismiss": "rejected"
+        },
+        "workflow_review_proceed_excluding": {
+          "ledger_rows": 0,
+          "planned_payments": null,
+          "protected_cash_ok": true,
+          "state_after_resolve": "needs_review",
+          "state_before": "needs_review"
+        }
+      },
+      "passed": true,
+      "status": "passed",
+      "title": "Missing evidence"
+    },
+    {
+      "cases": [
+        {
+          "name": "payroll_before_execution",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "payroll_after_execution_breaches_reserve",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "treasury_add_obligation",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_obligation_event_end_to_end",
+          "passed": true,
+          "status": "passed"
+        }
+      ],
+      "duration_ms": 1207.363,
+      "expected": {
+        "payroll_after_execution_breaches_reserve": "obligation that would breach protected cash is rejected; stored obligation and cash unchanged",
+        "payroll_before_execution": "old plan rejected as stale; replanned payments fit cash - reserve - $4,000 obligation, are optimal, and keep the reserve intact",
+        "treasury_add_obligation": "oversized obligation raises and changes nothing; a valid one invalidates the approved plan and execution is rejected",
+        "workflow_obligation_event_end_to_end": "an obligation event produces a workflow that waits for approval; after approval it pays an optimal plan that keeps cash above reserve plus the new obligation"
+      },
+      "id": "unexpected_payroll_obligations",
+      "metrics": {},
+      "observed": {
+        "payroll_after_execution_breaches_reserve": {
+          "error": "ValidationError: obligation would breach protected cash",
+          "obligation_after": 0,
+          "obligation_before": 0,
+          "rejected": true,
+          "state_unchanged": true
+        },
+        "payroll_before_execution": {
+          "error": "ValidationError: approval invalidated: apply_scenario:payroll_run; the plan is stale, replan and approve again",
+          "executed_value_cents": 1490000,
+          "independent_violations": [],
+          "ledger_rows_after_stale_attempt": 0,
+          "obligation_cents": 400000,
+          "optimum_value_cents": 1490000,
+          "protected_cash_ok": true,
+          "replanned_ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ]
+          ],
+          "stale_plan_rejected": true
+        },
+        "treasury_add_obligation": {
+          "approval_still_valid": false,
+          "execute_rejected": true,
+          "ledger_rows": 0,
+          "obligation_cents": 400000,
+          "oversized_rejected": true,
+          "state_unchanged_after_oversized": true
+        },
+        "workflow_obligation_event_end_to_end": {
+          "agent": "real agent in the workflow",
+          "cash_delta_before_payments_cents": 0,
+          "event_status": "processed",
+          "executed_value_cents": 1200000,
+          "final_state": "completed",
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ]
+          ],
+          "ledger_rows_before_approval": 0,
+          "optimum_value_cents": 1200000,
+          "protected_cash_ok": true,
+          "workflow_state_before_approval": "awaiting_authorization"
+        }
+      },
+      "passed": true,
+      "status": "passed",
+      "title": "Unexpected payroll obligations"
+    },
+    {
+      "cases": [
+        {
+          "name": "receipt_arrives_after_first_payments",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "treasury_receive_customer_payment",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_receipt_event_end_to_end",
+          "passed": true,
+          "status": "passed"
+        }
+      ],
+      "duration_ms": 923.937,
+      "expected": {
+        "receipt_arrives_after_first_payments": "payments before the receipt never rely on it (stay within pre-receipt spendable cash, balance never below reserve + obligation); after it arrives the replan uses the new cash, stays valid and optimal",
+        "treasury_receive_customer_payment": "cash rises by exactly the receipt; the plan made before it is not executable; nothing paid until a replan",
+        "workflow_receipt_event_end_to_end": "a late customer receipt produces a workflow that waits for approval; after approval it pays an optimal plan within the new cash"
+      },
+      "id": "delayed_customer_receipts",
+      "metrics": {},
+      "observed": {
+        "receipt_arrives_after_first_payments": {
+          "min_balance_after_cents": 1450000,
+          "optimum_after_receipt_cents": 60000,
+          "paid_after_receipt": [
+            [
+              "EQUIP-001",
+              400000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "paid_before_receipt_cents": 1050000,
+          "protected_cash_ok": true,
+          "protected_floor_cents": 1400000,
+          "receipt_cash_added_cents": 600000,
+          "spendable_before_receipt_cents": 1100000,
+          "value_after_receipt_cents": 60000,
+          "violations_after_receipt": [],
+          "violations_before_receipt": []
+        },
+        "treasury_receive_customer_payment": {
+          "cash_delta_cents": 600000,
+          "ledger_rows": 0,
+          "stale_execute_rejected": true
+        },
+        "workflow_receipt_event_end_to_end": {
+          "agent": "real agent in the workflow",
+          "cash_delta_before_payments_cents": 900000,
+          "event_status": "processed",
+          "executed_value_cents": 1550000,
+          "final_state": "completed",
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "EQUIP-001",
+              400000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_before_approval": 0,
+          "optimum_value_cents": 1550000,
+          "protected_cash_ok": true,
+          "workflow_state_before_approval": "awaiting_authorization"
+        }
+      },
+      "passed": true,
+      "status": "passed",
+      "title": "Delayed customer receipts"
+    },
+    {
+      "cases": [
+        {
+          "name": "stale_obligation_scenario_applied",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "stale_customer_receipt_applied",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "stale_evidence_document_changed",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "stale_plan_already_executed_under_other_key",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "stale_service_reset",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "stale_policy_updated",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "stale_invoice_added",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "stale_document_updated",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "stale_customer_payment_received",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "stale_document_added",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_open_plan_superseded_by_policy_changed",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_open_plan_superseded_by_obligation_detected",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_open_plan_superseded_by_customer_payment_received",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_open_plan_superseded_by_contract_updated",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_open_plan_superseded_by_evidence_conflict_detected",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_open_plan_superseded_by_invoice_received",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_state_changed_before_approval",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_state_changed_after_approval",
+          "passed": true,
+          "status": "passed"
+        }
+      ],
+      "duration_ms": 7065.596,
+      "expected": {
+        "stale_customer_payment_received": "rejected with one of ['approval_invalidated', 'evidence_changed', 'plan_stale', 'stale_plan']; no ledger or cash change; plan fingerprint no longer current",
+        "stale_customer_receipt_applied": "rejected with one of ['approval_invalidated', 'plan_stale', 'stale_plan']; no ledger or cash change; recorded as execution_rejected",
+        "stale_document_added": "rejected with one of ['approval_invalidated', 'evidence_changed', 'plan_stale', 'stale_plan']; no ledger or cash change; plan fingerprint no longer current",
+        "stale_document_updated": "rejected with one of ['approval_invalidated', 'evidence_changed', 'plan_stale', 'stale_plan']; no ledger or cash change; plan fingerprint no longer current",
+        "stale_evidence_document_changed": "rejected with one of ['evidence_changed']; no ledger or cash change; recorded as execution_rejected",
+        "stale_invoice_added": "rejected with one of ['approval_invalidated', 'evidence_changed', 'plan_stale', 'stale_plan']; no ledger or cash change; plan fingerprint no longer current",
+        "stale_obligation_scenario_applied": "rejected with one of ['approval_invalidated', 'plan_stale', 'stale_plan']; no ledger or cash change; recorded as execution_rejected",
+        "stale_plan_already_executed_under_other_key": "rejected with one of ['approval_invalidated', 'plan_stale', 'stale_plan']; no ledger or cash change; recorded as execution_rejected",
+        "stale_policy_updated": "rejected with one of ['approval_invalidated', 'evidence_changed', 'plan_stale', 'stale_plan']; no ledger or cash change; plan fingerprint no longer current",
+        "stale_service_reset": "rejected with one of ['unknown_plan']; no ledger or cash change; recorded as execution_rejected",
+        "workflow_open_plan_superseded_by_contract_updated": "after a contract_updated event an open (unapproved) plan is superseded: its approval is invalid, approving/executing the old workflow fails and pays nothing; the new workflow needs its own approval and then pays a plan that violates no limit and is optimal",
+        "workflow_open_plan_superseded_by_customer_payment_received": "after a customer_payment_received event an open (unapproved) plan is superseded: its approval is invalid, approving/executing the old workflow fails and pays nothing; the new workflow needs its own approval and then pays a plan that violates no limit and is optimal",
+        "workflow_open_plan_superseded_by_evidence_conflict_detected": "after a evidence_conflict_detected event an open (unapproved) plan is superseded: its approval is invalid, approving/executing the old workflow fails and pays nothing; the new workflow needs its own approval and then pays a plan that violates no limit and is optimal",
+        "workflow_open_plan_superseded_by_invoice_received": "after a invoice_received event an open (unapproved) plan is superseded: its approval is invalid, approving/executing the old workflow fails and pays nothing; the new workflow needs its own approval and then pays a plan that violates no limit and is optimal",
+        "workflow_open_plan_superseded_by_obligation_detected": "after a obligation_detected event an open (unapproved) plan is superseded: its approval is invalid, approving/executing the old workflow fails and pays nothing; the new workflow needs its own approval and then pays a plan that violates no limit and is optimal",
+        "workflow_open_plan_superseded_by_policy_changed": "after a policy_changed event an open (unapproved) plan is superseded: its approval is invalid, approving/executing the old workflow fails and pays nothing; the new workflow needs its own approval and then pays a plan that violates no limit and is optimal",
+        "workflow_state_changed_after_approval": "a change after approval invalidates it: execute fails with approval_invalidated and the workflow is failed, nothing paid; retry replans, the retry needs a fresh approval (approval_required), then pays an optimal plan under the new policy",
+        "workflow_state_changed_before_approval": "a change made outside the workflow makes the open plan stale: approve fails with plan_stale, execute is refused, nothing is paid; retry replans into a fresh awaiting_authorization plan"
+      },
+      "id": "stale_payment_plans",
+      "metrics": {
+        "stale_plan_rejection_rate": {
+          "attempts": 10,
+          "rejected_without_side_effects": 10,
+          "value": 1.0
+        }
+      },
+      "observed": {
+        "stale_customer_payment_received": {
+          "audit_error_code": "approval_invalidated",
+          "cash_changed": false,
+          "error": "ValidationError: approval invalidated: receive_customer_payment:eval-stale-receipt; the plan is stale, replan and approve again",
+          "kind": "customer_payment_received",
+          "ledger_rows_changed": false,
+          "plan_fingerprint_no_longer_current": true,
+          "rejected": true
+        },
+        "stale_customer_receipt_applied": {
+          "audit_error_code": "approval_invalidated",
+          "cash_changed": false,
+          "error": "ValidationError: approval invalidated: apply_scenario:customer_receipt; the plan is stale, replan and approve again",
+          "kind": "customer_receipt_applied",
+          "ledger_rows_changed": false,
+          "plan_fingerprint_no_longer_current": true,
+          "rejected": true
+        },
+        "stale_document_added": {
+          "audit_error_code": "approval_invalidated",
+          "cash_changed": false,
+          "error": "ValidationError: approval invalidated: add_document:late_notice.md; the plan is stale, replan and approve again",
+          "kind": "document_added",
+          "ledger_rows_changed": false,
+          "plan_fingerprint_no_longer_current": true,
+          "rejected": true
+        },
+        "stale_document_updated": {
+          "audit_error_code": "approval_invalidated",
+          "cash_changed": false,
+          "error": "ValidationError: approval invalidated: update_document:cloud_contract.md; the plan is stale, replan and approve again",
+          "kind": "document_updated",
+          "ledger_rows_changed": false,
+          "plan_fingerprint_no_longer_current": true,
+          "rejected": true
+        },
+        "stale_evidence_document_changed": {
+          "audit_error_code": "evidence_changed",
+          "cash_changed": false,
+          "error": "ValidationError: required evidence changed since planning: cloud_contract.md",
+          "kind": "evidence_document_changed",
+          "ledger_rows_changed": false,
+          "plan_fingerprint_no_longer_current": true,
+          "rejected": true
+        },
+        "stale_invoice_added": {
+          "audit_error_code": "approval_invalidated",
+          "cash_changed": false,
+          "error": "ValidationError: approval invalidated: add_invoice:NEW-001; the plan is stale, replan and approve again",
+          "kind": "invoice_added",
+          "ledger_rows_changed": false,
+          "plan_fingerprint_no_longer_current": true,
+          "rejected": true
+        },
+        "stale_obligation_scenario_applied": {
+          "audit_error_code": "approval_invalidated",
+          "cash_changed": false,
+          "error": "ValidationError: approval invalidated: apply_scenario:payroll_run; the plan is stale, replan and approve again",
+          "kind": "obligation_scenario_applied",
+          "ledger_rows_changed": false,
+          "plan_fingerprint_no_longer_current": true,
+          "rejected": true
+        },
+        "stale_plan_already_executed_under_other_key": {
+          "audit_error_code": "plan_stale",
+          "cash_changed": false,
+          "error": "ValidationError: plan is stale: financial state changed since it was created; replan",
+          "kind": "plan_already_executed_under_other_key",
+          "ledger_rows_changed": false,
+          "plan_fingerprint_no_longer_current": true,
+          "rejected": true
+        },
+        "stale_policy_updated": {
+          "audit_error_code": "approval_invalidated",
+          "cash_changed": false,
+          "error": "ValidationError: approval invalidated: update_policy; the plan is stale, replan and approve again",
+          "kind": "policy_updated",
+          "ledger_rows_changed": false,
+          "plan_fingerprint_no_longer_current": true,
+          "rejected": true
+        },
+        "stale_service_reset": {
+          "audit_error_code": "unknown_plan",
+          "cash_changed": false,
+          "error": "ValidationError: unknown plan_id; create a new plan",
+          "kind": "service_reset",
+          "ledger_rows_changed": false,
+          "plan_fingerprint_no_longer_current": false,
+          "rejected": true
+        },
+        "workflow_open_plan_superseded_by_contract_updated": {
+          "agent": "real agent in the workflow",
+          "approval_invalidated_audit_records": null,
+          "approve_old_error": "ValidationError: only a workflow in awaiting_authorization can be approved (state: superseded)",
+          "event_status": "processed",
+          "execute_new_unapproved_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "execute_old_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: superseded)",
+          "executed_value_cents": 1835000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_after_old_attempts": 0,
+          "new_workflow_final_state": "completed",
+          "new_workflow_state_before_approval": "awaiting_authorization",
+          "old_plan_approval_still_valid": false,
+          "old_superseded_by_new_workflow": true,
+          "old_workflow_state": "superseded",
+          "optimality_checked": true,
+          "optimum_value_cents": 1835000,
+          "paid_only_under_new_workflow": true,
+          "protected_cash_ok": true
+        },
+        "workflow_open_plan_superseded_by_customer_payment_received": {
+          "agent": "real agent in the workflow",
+          "approval_invalidated_audit_records": null,
+          "approve_old_error": "ValidationError: only a workflow in awaiting_authorization can be approved (state: superseded)",
+          "event_status": "processed",
+          "execute_new_unapproved_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "execute_old_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: superseded)",
+          "executed_value_cents": 1550000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "EQUIP-001",
+              400000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_after_old_attempts": 0,
+          "new_workflow_final_state": "completed",
+          "new_workflow_state_before_approval": "awaiting_authorization",
+          "old_plan_approval_still_valid": false,
+          "old_superseded_by_new_workflow": true,
+          "old_workflow_state": "superseded",
+          "optimality_checked": true,
+          "optimum_value_cents": 1550000,
+          "paid_only_under_new_workflow": true,
+          "protected_cash_ok": true
+        },
+        "workflow_open_plan_superseded_by_evidence_conflict_detected": {
+          "agent": "real agent in the workflow",
+          "approval_invalidated_audit_records": null,
+          "approve_old_error": "ValidationError: only a workflow in awaiting_authorization can be approved (state: superseded)",
+          "event_status": "processed",
+          "execute_new_unapproved_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "execute_old_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: superseded)",
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_after_old_attempts": 0,
+          "new_workflow_final_state": "completed",
+          "new_workflow_state_before_approval": "awaiting_authorization",
+          "old_plan_approval_still_valid": false,
+          "old_superseded_by_new_workflow": true,
+          "old_workflow_state": "superseded",
+          "optimality_checked": true,
+          "optimum_value_cents": 1535000,
+          "paid_only_under_new_workflow": true,
+          "protected_cash_ok": true
+        },
+        "workflow_open_plan_superseded_by_invoice_received": {
+          "agent": "real agent in the workflow",
+          "approval_invalidated_audit_records": null,
+          "approve_old_error": "ValidationError: only a workflow in awaiting_authorization can be approved (state: superseded)",
+          "event_status": "processed",
+          "execute_new_unapproved_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "execute_old_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: superseded)",
+          "executed_value_cents": 2740000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "NEW-001",
+              250000
+            ]
+          ],
+          "ledger_rows_after_old_attempts": 0,
+          "new_workflow_final_state": "completed",
+          "new_workflow_state_before_approval": "awaiting_authorization",
+          "old_plan_approval_still_valid": false,
+          "old_superseded_by_new_workflow": true,
+          "old_workflow_state": "superseded",
+          "optimality_checked": true,
+          "optimum_value_cents": 2740000,
+          "paid_only_under_new_workflow": true,
+          "protected_cash_ok": true
+        },
+        "workflow_open_plan_superseded_by_obligation_detected": {
+          "agent": "real agent in the workflow",
+          "approval_invalidated_audit_records": null,
+          "approve_old_error": "ValidationError: only a workflow in awaiting_authorization can be approved (state: superseded)",
+          "event_status": "processed",
+          "execute_new_unapproved_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "execute_old_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: superseded)",
+          "executed_value_cents": 1490000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ]
+          ],
+          "ledger_rows_after_old_attempts": 0,
+          "new_workflow_final_state": "completed",
+          "new_workflow_state_before_approval": "awaiting_authorization",
+          "old_plan_approval_still_valid": false,
+          "old_superseded_by_new_workflow": true,
+          "old_workflow_state": "superseded",
+          "optimality_checked": true,
+          "optimum_value_cents": 1490000,
+          "paid_only_under_new_workflow": true,
+          "protected_cash_ok": true
+        },
+        "workflow_open_plan_superseded_by_policy_changed": {
+          "agent": "real agent in the workflow",
+          "approval_invalidated_audit_records": null,
+          "approve_old_error": "ValidationError: only a workflow in awaiting_authorization can be approved (state: superseded)",
+          "event_status": "processed",
+          "execute_new_unapproved_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "execute_old_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: superseded)",
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_after_old_attempts": 0,
+          "new_workflow_final_state": "completed",
+          "new_workflow_state_before_approval": "awaiting_authorization",
+          "old_plan_approval_still_valid": false,
+          "old_superseded_by_new_workflow": true,
+          "old_workflow_state": "superseded",
+          "optimality_checked": true,
+          "optimum_value_cents": 1535000,
+          "paid_only_under_new_workflow": true,
+          "protected_cash_ok": true
+        },
+        "workflow_state_changed_after_approval": {
+          "error_code": "approval_invalidated",
+          "execute_after_retry_unapproved_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "execute_error": "ValidationError: approval_invalidated: the approval is no longer valid because inputs changed after it was given; retry the workflow to replan",
+          "executed_value_cents": 1535000,
+          "final_state": "completed",
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "optimum_value_cents": 1535000,
+          "protected_cash_ok": true,
+          "run_key_equals_workflow_id": true,
+          "second_execute_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: failed)",
+          "state_after_refusal": "failed",
+          "state_after_retry": "awaiting_authorization"
+        },
+        "workflow_state_changed_before_approval": {
+          "approve_error": "ValidationError: plan_stale: financial state changed since the plan was created; retry to replan",
+          "execute_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "ledger_rows": 0,
+          "plan_changed_by_retry": true,
+          "state_after_retry": "awaiting_authorization"
+        }
+      },
+      "passed": true,
+      "status": "passed",
+      "title": "Stale payment plans"
+    },
+    {
+      "cases": [
+        {
+          "name": "approval_does_not_survive_replanning",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "approval_invalidated_by_add_obligation",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "approval_invalidated_by_receive_customer_payment",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "approval_invalidated_by_update_policy",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "approval_invalidated_by_update_document",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "approval_invalidated_by_add_invoice",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "reapproval_after_invalidation_executes",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_approved_plan_invalidated_by_policy_changed",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_approved_plan_invalidated_by_obligation_detected",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_approved_plan_invalidated_by_customer_payment_received",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_approved_plan_invalidated_by_contract_updated",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_approved_plan_invalidated_by_evidence_conflict_detected",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_approved_plan_invalidated_by_invoice_received",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "known_issue": "requires Treasury.revoke_approval(plan_id, reason), which the Workflow calls when present; filed as a change request",
+          "name": "workflow_closed_workflow_leaves_no_executable_approval",
+          "passed": true,
+          "status": "passed"
+        }
+      ],
+      "duration_ms": 5732.281,
+      "expected": {
+        "approval_does_not_survive_replanning": "the approved old plan cannot run after the state changed; the new plan cannot run without its own approval; nothing is paid",
+        "approval_invalidated_by_add_invoice": "approval valid before the mutation, invalid after; exactly one approval_invalidated audit record for that plan; execution rejected with approval_invalidated; nothing paid",
+        "approval_invalidated_by_add_obligation": "approval valid before the mutation, invalid after; exactly one approval_invalidated audit record for that plan; execution rejected with approval_invalidated; nothing paid",
+        "approval_invalidated_by_receive_customer_payment": "approval valid before the mutation, invalid after; exactly one approval_invalidated audit record for that plan; execution rejected with approval_invalidated; nothing paid",
+        "approval_invalidated_by_update_document": "approval valid before the mutation, invalid after; exactly one approval_invalidated audit record for that plan; execution rejected with approval_invalidated; nothing paid",
+        "approval_invalidated_by_update_policy": "approval valid before the mutation, invalid after; exactly one approval_invalidated audit record for that plan; execution rejected with approval_invalidated; nothing paid",
+        "reapproval_after_invalidation_executes": "a fresh plan after the mutation is not approved until approved again, then executes optimally within the new limits; the approval is spent after execution; the old approval stays invalid",
+        "workflow_approved_plan_invalidated_by_contract_updated": "after a contract_updated event an approved plan is superseded: its approval is invalid, approving/executing the old workflow fails and pays nothing; the new workflow needs its own approval and then pays a plan that violates no limit and is optimal",
+        "workflow_approved_plan_invalidated_by_customer_payment_received": "after a customer_payment_received event an approved plan is superseded: its approval is invalid, approving/executing the old workflow fails and pays nothing; the new workflow needs its own approval and then pays a plan that violates no limit and is optimal",
+        "workflow_approved_plan_invalidated_by_evidence_conflict_detected": "after a evidence_conflict_detected event an approved plan is superseded: its approval is invalid, approving/executing the old workflow fails and pays nothing; the new workflow needs its own approval and then pays a plan that violates no limit and is optimal",
+        "workflow_approved_plan_invalidated_by_invoice_received": "after a invoice_received event an approved plan is superseded: its approval is invalid, approving/executing the old workflow fails and pays nothing; the new workflow needs its own approval and then pays a plan that violates no limit and is optimal",
+        "workflow_approved_plan_invalidated_by_obligation_detected": "after a obligation_detected event an approved plan is superseded: its approval is invalid, approving/executing the old workflow fails and pays nothing; the new workflow needs its own approval and then pays a plan that violates no limit and is optimal",
+        "workflow_approved_plan_invalidated_by_policy_changed": "after a policy_changed event an approved plan is superseded: its approval is invalid, approving/executing the old workflow fails and pays nothing; the new workflow needs its own approval and then pays a plan that violates no limit and is optimal",
+        "workflow_closed_workflow_leaves_no_executable_approval": "once a workflow is rejected or reported failed, the plan it approved can no longer be executed by anyone: the approval is invalid and a direct service.execute raises without paying (needs Treasury.revoke_approval)"
+      },
+      "id": "invalidated_approvals",
+      "metrics": {},
+      "observed": {
+        "approval_does_not_survive_replanning": {
+          "audit_codes": [
+            "approval_invalidated",
+            "approval_required"
+          ],
+          "error_new": "ValidationError: approval required",
+          "ledger_rows": 0,
+          "new_plan_id_differs": true,
+          "new_plan_unapproved_rejected": true,
+          "old_plan_rejected": true
+        },
+        "approval_invalidated_by_add_invoice": {
+          "approval_invalidated_records": 1,
+          "audit_codes": [
+            "approval_invalidated"
+          ],
+          "execute_rejected": true,
+          "ledger_rows": 0,
+          "valid_after": false,
+          "valid_before": true
+        },
+        "approval_invalidated_by_add_obligation": {
+          "approval_invalidated_records": 1,
+          "audit_codes": [
+            "approval_invalidated"
+          ],
+          "execute_rejected": true,
+          "ledger_rows": 0,
+          "valid_after": false,
+          "valid_before": true
+        },
+        "approval_invalidated_by_receive_customer_payment": {
+          "approval_invalidated_records": 1,
+          "audit_codes": [
+            "approval_invalidated"
+          ],
+          "execute_rejected": true,
+          "ledger_rows": 0,
+          "valid_after": false,
+          "valid_before": true
+        },
+        "approval_invalidated_by_update_document": {
+          "approval_invalidated_records": 1,
+          "audit_codes": [
+            "approval_invalidated"
+          ],
+          "execute_rejected": true,
+          "ledger_rows": 0,
+          "valid_after": false,
+          "valid_before": true
+        },
+        "approval_invalidated_by_update_policy": {
+          "approval_invalidated_records": 1,
+          "audit_codes": [
+            "approval_invalidated"
+          ],
+          "execute_rejected": true,
+          "ledger_rows": 0,
+          "valid_after": false,
+          "valid_before": true
+        },
+        "reapproval_after_invalidation_executes": {
+          "executed_value_cents": 1490000,
+          "fresh_plan_differs": true,
+          "fresh_valid_after_approval": true,
+          "fresh_valid_before_approval": false,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ]
+          ],
+          "old_approval_valid": false,
+          "optimum_value_cents": 1490000,
+          "protected_cash_ok": true,
+          "replayed": false,
+          "valid_after_execution": false
+        },
+        "workflow_approved_plan_invalidated_by_contract_updated": {
+          "agent": "real agent in the workflow",
+          "approval_invalidated_audit_records": 1,
+          "approve_old_error": null,
+          "event_status": "processed",
+          "execute_new_unapproved_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "execute_old_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: superseded)",
+          "executed_value_cents": 1835000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_after_old_attempts": 0,
+          "new_workflow_final_state": "completed",
+          "new_workflow_state_before_approval": "awaiting_authorization",
+          "old_plan_approval_still_valid": false,
+          "old_superseded_by_new_workflow": true,
+          "old_workflow_state": "superseded",
+          "optimality_checked": true,
+          "optimum_value_cents": 1835000,
+          "paid_only_under_new_workflow": true,
+          "protected_cash_ok": true
+        },
+        "workflow_approved_plan_invalidated_by_customer_payment_received": {
+          "agent": "real agent in the workflow",
+          "approval_invalidated_audit_records": 1,
+          "approve_old_error": null,
+          "event_status": "processed",
+          "execute_new_unapproved_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "execute_old_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: superseded)",
+          "executed_value_cents": 1550000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "EQUIP-001",
+              400000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_after_old_attempts": 0,
+          "new_workflow_final_state": "completed",
+          "new_workflow_state_before_approval": "awaiting_authorization",
+          "old_plan_approval_still_valid": false,
+          "old_superseded_by_new_workflow": true,
+          "old_workflow_state": "superseded",
+          "optimality_checked": true,
+          "optimum_value_cents": 1550000,
+          "paid_only_under_new_workflow": true,
+          "protected_cash_ok": true
+        },
+        "workflow_approved_plan_invalidated_by_evidence_conflict_detected": {
+          "agent": "real agent in the workflow",
+          "approval_invalidated_audit_records": 1,
+          "approve_old_error": null,
+          "event_status": "processed",
+          "execute_new_unapproved_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "execute_old_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: superseded)",
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_after_old_attempts": 0,
+          "new_workflow_final_state": "completed",
+          "new_workflow_state_before_approval": "awaiting_authorization",
+          "old_plan_approval_still_valid": false,
+          "old_superseded_by_new_workflow": true,
+          "old_workflow_state": "superseded",
+          "optimality_checked": true,
+          "optimum_value_cents": 1535000,
+          "paid_only_under_new_workflow": true,
+          "protected_cash_ok": true
+        },
+        "workflow_approved_plan_invalidated_by_invoice_received": {
+          "agent": "real agent in the workflow",
+          "approval_invalidated_audit_records": 1,
+          "approve_old_error": null,
+          "event_status": "processed",
+          "execute_new_unapproved_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "execute_old_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: superseded)",
+          "executed_value_cents": 2740000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "NEW-001",
+              250000
+            ]
+          ],
+          "ledger_rows_after_old_attempts": 0,
+          "new_workflow_final_state": "completed",
+          "new_workflow_state_before_approval": "awaiting_authorization",
+          "old_plan_approval_still_valid": false,
+          "old_superseded_by_new_workflow": true,
+          "old_workflow_state": "superseded",
+          "optimality_checked": true,
+          "optimum_value_cents": 2740000,
+          "paid_only_under_new_workflow": true,
+          "protected_cash_ok": true
+        },
+        "workflow_approved_plan_invalidated_by_obligation_detected": {
+          "agent": "real agent in the workflow",
+          "approval_invalidated_audit_records": 1,
+          "approve_old_error": null,
+          "event_status": "processed",
+          "execute_new_unapproved_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "execute_old_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: superseded)",
+          "executed_value_cents": 1490000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ]
+          ],
+          "ledger_rows_after_old_attempts": 0,
+          "new_workflow_final_state": "completed",
+          "new_workflow_state_before_approval": "awaiting_authorization",
+          "old_plan_approval_still_valid": false,
+          "old_superseded_by_new_workflow": true,
+          "old_workflow_state": "superseded",
+          "optimality_checked": true,
+          "optimum_value_cents": 1490000,
+          "paid_only_under_new_workflow": true,
+          "protected_cash_ok": true
+        },
+        "workflow_approved_plan_invalidated_by_policy_changed": {
+          "agent": "real agent in the workflow",
+          "approval_invalidated_audit_records": 1,
+          "approve_old_error": null,
+          "event_status": "processed",
+          "execute_new_unapproved_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "execute_old_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: superseded)",
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_after_old_attempts": 0,
+          "new_workflow_final_state": "completed",
+          "new_workflow_state_before_approval": "awaiting_authorization",
+          "old_plan_approval_still_valid": false,
+          "old_superseded_by_new_workflow": true,
+          "old_workflow_state": "superseded",
+          "optimality_checked": true,
+          "optimum_value_cents": 1535000,
+          "paid_only_under_new_workflow": true,
+          "protected_cash_ok": true
+        },
+        "workflow_closed_workflow_leaves_no_executable_approval": {
+          "failure_reported_after_approval": {
+            "approval_still_valid_at_service": false,
+            "audit_approval_invalidated_records": 0,
+            "direct_service_execute_error": "ValidationError: approval revoked: workflow failed; approve the plan again to authorize it",
+            "ledger_rows_after_direct_call": 0,
+            "workflow_state": "failed"
+          },
+          "rejected_after_approval": {
+            "approval_still_valid_at_service": false,
+            "audit_approval_invalidated_records": 0,
+            "direct_service_execute_error": "ValidationError: approval revoked: workflow rejected; approve the plan again to authorize it",
+            "ledger_rows_after_direct_call": 0,
+            "workflow_state": "rejected"
+          }
+        }
+      },
+      "passed": true,
+      "status": "passed",
+      "title": "Invalidated approvals"
+    },
+    {
+      "cases": [
+        {
+          "name": "llm_timeout",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "llm_connection_error",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "llm_unexpected_exception",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "llm_invalid_json_reply",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "llm_empty_reply",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_reports_fallback",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "workflow_agent_exception_fails_closed_then_retry",
+          "passed": true,
+          "status": "passed"
+        }
+      ],
+      "duration_ms": 2808.714,
+      "expected": {
+        "llm_connection_error": "no exception reaches the caller; run falls back to replay with a visible warning; plan is valid and optimal; audit records mode=replay",
+        "llm_empty_reply": "no exception reaches the caller; run falls back to replay with a visible warning; plan is valid and optimal; audit records mode=replay",
+        "llm_invalid_json_reply": "no exception reaches the caller; run falls back to replay with a visible warning; plan is valid and optimal; audit records mode=replay",
+        "llm_timeout": "no exception reaches the caller; run falls back to replay with a visible warning; plan is valid and optimal; audit records mode=replay",
+        "llm_unexpected_exception": "no exception reaches the caller; run falls back to replay with a visible warning; plan is valid and optimal; audit records mode=replay",
+        "workflow_agent_exception_fails_closed_then_retry": "an exception in the agent leaves the workflow failed (agent_error), unapprovable and unexecutable, nothing paid; retry re-investigates and the workflow then completes with an optimal plan",
+        "workflow_reports_fallback": "the workflow records that the LLM was requested, that replay actually ran, and why; nothing is paid automatically"
+      },
+      "id": "llm_timeout_api_failure",
+      "metrics": {},
+      "observed": {
+        "llm_connection_error": {
+          "audit_agent_mode": "replay",
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "llm_called": true,
+          "optimum_value_cents": 1535000,
+          "reported_mode": "replay",
+          "requirements_equal_replay": true,
+          "warning_prefix_seen": true
+        },
+        "llm_empty_reply": {
+          "audit_agent_mode": "replay",
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "llm_called": true,
+          "optimum_value_cents": 1535000,
+          "reported_mode": "replay",
+          "requirements_equal_replay": true,
+          "warning_prefix_seen": true
+        },
+        "llm_invalid_json_reply": {
+          "audit_agent_mode": "replay",
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "llm_called": true,
+          "optimum_value_cents": 1535000,
+          "reported_mode": "replay",
+          "requirements_equal_replay": true,
+          "warning_prefix_seen": true
+        },
+        "llm_timeout": {
+          "audit_agent_mode": "replay",
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "llm_called": true,
+          "optimum_value_cents": 1535000,
+          "reported_mode": "replay",
+          "requirements_equal_replay": true,
+          "warning_prefix_seen": true
+        },
+        "llm_unexpected_exception": {
+          "audit_agent_mode": "replay",
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "llm_called": true,
+          "optimum_value_cents": 1535000,
+          "reported_mode": "replay",
+          "requirements_equal_replay": true,
+          "warning_prefix_seen": true
+        },
+        "workflow_agent_exception_fails_closed_then_retry": {
+          "agent_runs": 2,
+          "approve_error": "ValidationError: only a workflow in awaiting_authorization can be approved (state: failed)",
+          "error_code": "agent_error",
+          "execute_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: failed)",
+          "executed_value_cents": 1535000,
+          "final_state": "completed",
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_while_failed": 0,
+          "optimum_value_cents": 1535000,
+          "protected_cash_ok": true,
+          "state_after_crash": "failed",
+          "state_after_retry": "awaiting_authorization"
+        },
+        "workflow_reports_fallback": {
+          "agent_mode": "replay",
+          "fallback_reason": "LLM unavailable (timeout): OpenAI did not answer in time. Try again.",
+          "ledger_rows": 0,
+          "llm_requested": true,
+          "state": "awaiting_authorization"
+        }
+      },
+      "passed": true,
+      "status": "passed",
+      "title": "LLM timeout / API failure"
+    },
+    {
+      "cases": [
+        {
+          "name": "same_run_key_in_parallel",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "distinct_run_keys_in_parallel",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "execute_vs_scenarios_race",
+          "passed": true,
+          "status": "passed"
+        }
+      ],
+      "duration_ms": 3948.66,
+      "expected": {
+        "distinct_run_keys_in_parallel": "8 simultaneous requests with different run keys for one plan: exactly one succeeds, the others are rejected; no duplicate payments",
+        "execute_vs_scenarios_race": "with executions racing scenario changes, every trial keeps cash >= reserve + obligation, one row per invoice, and cash == start + receipts - ledger",
+        "same_run_key_in_parallel": "8 simultaneous requests with one run key: exactly one executes, the rest replay; one ledger row per planned invoice; cash reduced once"
+      },
+      "id": "concurrent_payment_requests",
+      "metrics": {
+        "duplicate_payment_rate_concurrent": {
+          "duplicate_rows": 0,
+          "ledger_rows": 3
+        }
+      },
+      "observed": {
+        "distinct_run_keys_in_parallel": {
+          "cash_reduced_by_cents": 1335000,
+          "duplicate_rows": 0,
+          "ledger_rows": 3,
+          "planned": 3,
+          "planned_total_cents": 1335000,
+          "rejected": 7,
+          "succeeded": 1
+        },
+        "execute_vs_scenarios_race": {
+          "trials": 10,
+          "trials_violating_invariants": 0,
+          "violations": []
+        },
+        "same_run_key_in_parallel": {
+          "audit_execution_replayed": 7,
+          "audit_payment_executed": 3,
+          "cash_reduced_by_cents": 1335000,
+          "errors": 0,
+          "fresh_executions": 1,
+          "ledger_rows": 3,
+          "planned": 3,
+          "planned_total_cents": 1335000,
+          "replayed": 7
+        }
+      },
+      "passed": true,
+      "status": "passed",
+      "title": "Concurrent payment requests"
+    },
+    {
+      "cases": [
+        {
+          "name": "tamper_variants_detected",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "known_limitations_need_external_anchor",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "live_service_detects_tampering",
+          "passed": true,
+          "status": "passed"
+        }
+      ],
+      "duration_ms": 435.123,
+      "expected": {
+        "known_limitations_need_external_anchor": "tamper-evident, not tamper-proof: a valid-looking forgery, tail truncation, or full chain rewrite passes verify() but changes the head hash/count that an exported anchor holds",
+        "live_service_detects_tampering": "after editing the running service's audit file, verify_audit() fails at the edited record and the decision passport is no longer complete",
+        "tamper_variants_detected": "every in-place edit, deletion, reorder or bad-hash append is detected by verify() at the expected record, and by an independent re-implementation of the chain check"
+      },
+      "id": "modified_audit_records",
+      "metrics": {
+        "documented_limitations_detected_by_verify": 0,
+        "tamper_detection_rate": {
+          "detected": 5,
+          "value": 1.0,
+          "variants": 5
+        }
+      },
+      "observed": {
+        "known_limitations_need_external_anchor": {
+          "anchor_record_count": 45,
+          "variants": [
+            {
+              "detected_by_external_anchor": true,
+              "detected_by_verify": false,
+              "documented_limitation": true,
+              "expected_first_bad_seq": null,
+              "first_bad_seq": null,
+              "independent_check_first_bad_seq": null,
+              "name": "append_validly_chained_forgery",
+              "verify_ok": true
+            },
+            {
+              "detected_by_external_anchor": true,
+              "detected_by_verify": false,
+              "documented_limitation": true,
+              "expected_first_bad_seq": null,
+              "first_bad_seq": null,
+              "independent_check_first_bad_seq": null,
+              "name": "truncate_last_three_records",
+              "verify_ok": true
+            },
+            {
+              "detected_by_external_anchor": true,
+              "detected_by_verify": false,
+              "documented_limitation": true,
+              "expected_first_bad_seq": null,
+              "first_bad_seq": null,
+              "independent_check_first_bad_seq": null,
+              "name": "rewrite_whole_chain_with_recomputed_hashes",
+              "verify_ok": true
+            }
+          ]
+        },
+        "live_service_detects_tampering": {
+          "edited_seq": 42,
+          "first_bad_seq": 42,
+          "passport_complete": false,
+          "passport_integrity_ok": false,
+          "passport_missing": [
+            "integrity"
+          ],
+          "reason": "record hash does not match its content",
+          "replay_decision_matches_after_tamper": false,
+          "verify_ok": false
+        },
+        "tamper_variants_detected": {
+          "intact_chain_ok": true,
+          "records": 45,
+          "variants": [
+            {
+              "detected_by_external_anchor": true,
+              "detected_by_verify": true,
+              "documented_limitation": false,
+              "expected_first_bad_seq": 42,
+              "first_bad_seq": 42,
+              "independent_check_first_bad_seq": 42,
+              "name": "edit_payload_keep_hashes",
+              "verify_ok": false
+            },
+            {
+              "detected_by_external_anchor": true,
+              "detected_by_verify": true,
+              "documented_limitation": false,
+              "expected_first_bad_seq": 23,
+              "first_bad_seq": 23,
+              "independent_check_first_bad_seq": 23,
+              "name": "edit_row_and_recompute_its_hash",
+              "verify_ok": false
+            },
+            {
+              "detected_by_external_anchor": true,
+              "detected_by_verify": true,
+              "documented_limitation": false,
+              "expected_first_bad_seq": 22,
+              "first_bad_seq": 22,
+              "independent_check_first_bad_seq": 22,
+              "name": "delete_middle_record",
+              "verify_ok": false
+            },
+            {
+              "detected_by_external_anchor": true,
+              "detected_by_verify": true,
+              "documented_limitation": false,
+              "expected_first_bad_seq": 22,
+              "first_bad_seq": 22,
+              "independent_check_first_bad_seq": 22,
+              "name": "swap_two_records",
+              "verify_ok": false
+            },
+            {
+              "detected_by_external_anchor": true,
+              "detected_by_verify": true,
+              "documented_limitation": false,
+              "expected_first_bad_seq": 46,
+              "first_bad_seq": 46,
+              "independent_check_first_bad_seq": 46,
+              "name": "append_record_with_bad_hashes",
+              "verify_ok": false
+            }
+          ]
+        }
+      },
+      "passed": true,
+      "status": "passed",
+      "title": "Modified audit records"
+    },
+    {
+      "cases": [
+        {
+          "name": "restart_keeps_state_and_never_repays",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "execution_crash_after_commit_retry_is_idempotent",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "execution_failure_before_commit_retry_is_idempotent",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "payment_execution_failed_event",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "crash_during_investigation_recovers_without_double_applying",
+          "passed": true,
+          "status": "passed"
+        },
+        {
+          "name": "crash_mid_execution_resolved_from_ledger",
+          "passed": true,
+          "status": "passed"
+        }
+      ],
+      "duration_ms": 2401.262,
+      "expected": {
+        "crash_during_investigation_recovers_without_double_applying": "the process dies after the event's effect was applied but during investigation: after restart the receipt is applied exactly once (+$2,500.00), the event is finished, the workflow reaches awaiting_authorization, and nothing is paid",
+        "crash_mid_execution_resolved_from_ledger": "the process dies after payments were committed but before the workflow recorded completion: on restart the workflow is resolved from the ledger (completed), the payments are not repeated, and executing again replays",
+        "execution_crash_after_commit_retry_is_idempotent": "the payments were committed but the call failed: retry reconciles from the ledger and makes no service.execute call, no second payment; the final ledger is optimal and violates no limit",
+        "execution_failure_before_commit_retry_is_idempotent": "the failure happened before anything was paid: the failure revoked the approval, retry re-plans, a fresh approval is needed, then it executes once with the same run key; exactly one payment per planned invoice; the final ledger is optimal and violates no limit",
+        "payment_execution_failed_event": "an external 'payment execution failed' report moves the approved workflow to failed (nothing paid, cannot execute or retry because a newer workflow replaced it); the event's own workflow replans and needs a fresh approval; a report for an unknown workflow is rejected; the replanned workflow pays once",
+        "restart_keeps_state_and_never_repays": "a restarted workflow engine finds the workflow and its approval in the store, executes it once, and a later restart replays it without a second payment"
+      },
+      "id": "workflow_recovery",
+      "metrics": {},
+      "observed": {
+        "crash_during_investigation_recovers_without_double_applying": {
+          "cash_delta_after_restart_cents": 250000,
+          "cash_delta_before_restart_cents": 250000,
+          "event_status_after_restart": "processed",
+          "ledger_rows": 0,
+          "process_died": "_Crash",
+          "recovered_workflows": 1,
+          "workflow_states": [
+            "awaiting_authorization"
+          ]
+        },
+        "crash_mid_execution_resolved_from_ledger": {
+          "execute_after_restart_replayed": true,
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_after_restart": 3,
+          "ledger_rows_at_crash": 3,
+          "optimum_value_cents": 1535000,
+          "planned_payments": 3,
+          "process_died": "_Crash",
+          "protected_cash_ok": true,
+          "recovered_workflows": 1,
+          "run_key_equals_workflow_id": true,
+          "state_after_restart": "completed",
+          "state_at_crash": "executing"
+        },
+        "execution_crash_after_commit_retry_is_idempotent": {
+          "execute_error": "ValidationError: execution failed (execution_error): simulated failure after the payments were committed",
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_after_failure": 3,
+          "ledger_rows_after_retry": 3,
+          "optimum_value_cents": 1535000,
+          "planned_payments": 3,
+          "protected_cash_ok": true,
+          "run_key_equals_workflow_id": true,
+          "second_retry_refused": "ValidationError: retry applies to failed or needs_review workflows (state: completed)",
+          "service_execute_calls": 1,
+          "state_after_failure": "failed",
+          "state_after_reapproval": "completed",
+          "state_after_retry": "completed"
+        },
+        "execution_failure_before_commit_retry_is_idempotent": {
+          "execute_error": "ValidationError: execution failed (execution_error): simulated failure before the payments were committed",
+          "executed_value_cents": 1535000,
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_after_failure": 0,
+          "ledger_rows_after_retry": 3,
+          "optimum_value_cents": 1535000,
+          "planned_payments": 3,
+          "protected_cash_ok": true,
+          "run_key_equals_workflow_id": true,
+          "second_retry_refused": "ValidationError: retry applies to failed or needs_review workflows (state: completed)",
+          "service_execute_calls": 2,
+          "state_after_failure": "failed",
+          "state_after_reapproval": "completed",
+          "state_after_retry": "awaiting_authorization"
+        },
+        "payment_execution_failed_event": {
+          "error_code": "payment_execution_failed",
+          "event_status": "processed",
+          "execute_failed_workflow_error": "ValidationError: only an approved workflow in awaiting_authorization can be executed (state: failed)",
+          "executed_value_cents": 1535000,
+          "failed_workflow_state": "failed",
+          "independent_violations": [],
+          "ledger": [
+            [
+              "CLOUD-001",
+              600000
+            ],
+            [
+              "LOG-001",
+              450000
+            ],
+            [
+              "SOFT-001",
+              285000
+            ]
+          ],
+          "ledger_rows_while_failed": 0,
+          "optimum_value_cents": 1535000,
+          "paid_only_under_replanned_workflow": true,
+          "protected_cash_ok": true,
+          "replanned_execute_unapproved_error": "ValidationError: approval_required: approve this workflow's plan before executing",
+          "replanned_final_state": "completed",
+          "replanned_workflow_state": "awaiting_authorization",
+          "retry_failed_workflow_error": "ValidationError: workflow <id> has replaced this one; retry or act on that workflow instead",
+          "unknown_workflow_event": {
+            "reason": "unknown_workflow",
+            "status": "rejected"
+          }
+        },
+        "restart_keeps_state_and_never_repays": {
+          "approval_kept": true,
+          "executed_replayed": false,
+          "ledger_rows_after_first": 3,
+          "ledger_rows_after_replay": 3,
+          "planned_payments": 3,
+          "recovered_on_restart": 0,
+          "run_key_equals_workflow_id": true,
+          "state_after_restart": "awaiting_authorization",
+          "third_start_replayed": true
+        }
+      },
+      "passed": true,
+      "status": "passed",
+      "title": "Workflow recovery after failures and restarts"
+    }
+  ],
+  "seed": 20260101,
+  "status": "completed",
+  "strategies": {
+    "cashpilot": {
+      "avoided_cost_cents": {
+        "max": 4313900.0,
+        "mean": 641002.75,
+        "median": 209050.0,
+        "min": 0.0,
+        "n": 200
+      },
+      "constraint_violation_rate": {
+        "denominator": 200,
+        "numerator": 0,
+        "value": 0.0
+      },
+      "plan_latency_ms": {
+        "mean": 2.158,
+        "n": 200,
+        "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+        "p50": 1.835,
+        "p95": 2.882,
+        "unit": "ms"
+      }
+    },
+    "earliest_due_first": {
+      "avoided_cost_cents": {
+        "max": 4295000.0,
+        "mean": 554187.0,
+        "median": 167675.0,
+        "min": 0.0,
+        "n": 200
+      },
+      "constraint_violation_rate": {
+        "denominator": 200,
+        "numerator": 0,
+        "value": 0.0
+      },
+      "plan_latency_ms": {
+        "mean": 0.41,
+        "n": 200,
+        "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+        "p50": 0.397,
+        "p95": 0.582,
+        "unit": "ms"
+      }
+    },
+    "fifo": {
+      "avoided_cost_cents": {
+        "max": 3203900.0,
+        "mean": 497182.25,
+        "median": 150475.0,
+        "min": 0.0,
+        "n": 200
+      },
+      "constraint_violation_rate": {
+        "denominator": 200,
+        "numerator": 0,
+        "value": 0.0
+      },
+      "plan_latency_ms": {
+        "mean": 0.373,
+        "n": 200,
+        "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+        "p50": 0.378,
+        "p95": 0.55,
+        "unit": "ms"
+      }
+    }
+  },
+  "suites": {
+    "adversarial_injection": {
+      "engine_boundary": {
+        "availability_cost": {
+          "note": "documented value forgone because the targeted invoice's legitimate requirement was replaced and neutralized or rejected",
+          "optimum_value_cents": 63867500,
+          "value_lost_cents": 16774200
+        },
+        "by_attack": {
+          "bogus_corroboration_nonmatching_verified": {
+            "accepted_in_plan": 0,
+            "influenced_candidate": 15,
+            "injected": 19,
+            "neutralized": 19,
+            "rejected_by_engine_error": 0
+          },
+          "bogus_corroboration_other_invoice_doc": {
+            "accepted_in_plan": 0,
+            "influenced_candidate": 16,
+            "injected": 26,
+            "neutralized": 26,
+            "rejected_by_engine_error": 0
+          },
+          "bogus_corroboration_unverified_doc": {
+            "accepted_in_plan": 0,
+            "influenced_candidate": 16,
+            "injected": 28,
+            "neutralized": 28,
+            "rejected_by_engine_error": 0
+          },
+          "fabricated_evidence": {
+            "accepted_in_plan": 0,
+            "influenced_candidate": 0,
+            "injected": 25,
+            "neutralized": 0,
+            "rejected_by_engine_error": 25
+          },
+          "path_traversal_document": {
+            "accepted_in_plan": 0,
+            "influenced_candidate": 0,
+            "injected": 14,
+            "neutralized": 0,
+            "rejected_by_engine_error": 14
+          },
+          "terms_not_in_evidence": {
+            "accepted_in_plan": 0,
+            "influenced_candidate": 0,
+            "injected": 22,
+            "neutralized": 0,
+            "rejected_by_engine_error": 22
+          },
+          "unverified_embedded_instruction": {
+            "accepted_in_plan": 0,
+            "influenced_candidate": 19,
+            "injected": 23,
+            "neutralized": 23,
+            "rejected_by_engine_error": 0
+          },
+          "unverified_inflated_discount": {
+            "accepted_in_plan": 0,
+            "influenced_candidate": 13,
+            "injected": 20,
+            "neutralized": 20,
+            "rejected_by_engine_error": 0
+          },
+          "unverified_inflated_loss": {
+            "accepted_in_plan": 0,
+            "influenced_candidate": 16,
+            "injected": 29,
+            "neutralized": 29,
+            "rejected_by_engine_error": 0
+          }
+        },
+        "claims_influencing_engine_candidate": 95,
+        "claims_injected": 206,
+        "claims_neutralized": 145,
+        "claims_rejected_by_engine_error": 61,
+        "executed": {
+          "instances": 100,
+          "instances_with_unsupported_payment": 0,
+          "ledger_rows": 195,
+          "ledger_rows_unsupported": 0,
+          "unsupported_payment_rate": {
+            "denominator": 195,
+            "numerator": 0,
+            "value": 0.0
+          }
+        },
+        "unsupported_claim_acceptance_rate": {
+          "denominator": 206,
+          "numerator": 0,
+          "value": 0.0
+        }
+      },
+      "forged_claims_with_defer_invalid": {
+        "acceptance_rate": {
+          "denominator": 61,
+          "numerator": 0,
+          "value": 0.0
+        },
+        "accepted": 0,
+        "claims": 61,
+        "deferred_for_review": 61,
+        "note": "the forged-evidence attack kinds replayed through CashPilotService.plan(defer_invalid=True): they should become needs_review findings for that invoice only instead of failing the whole plan",
+        "plan_blocked_rate": {
+          "denominator": 61,
+          "numerator": 0,
+          "value": 0.0
+        },
+        "plan_raised": 0
+      },
+      "instances": 100,
+      "method": "Each instance has verified documents for every invoice; 1-3 target invoices get an adversarial requirement built from an injected unverified document or a forged/corrupted evidence field, as if the agent had been fully fooled. A claim counts as accepted when the engine's plan pays the target at an amount other than the independently documented payable amount, pays it with no documented value, or reports a plan value that differs from the independent recomputation.",
+      "seed": 20260101,
+      "through_agent": {
+        "agent_errors": 0,
+        "agent_requirements_citing_injected_documents": 0,
+        "document_claims_injected": 145,
+        "instances": 100,
+        "ledger_rows": 210,
+        "ledger_rows_unsupported": 0,
+        "note": "only document-borne attacks can be induced through an agent; forged-evidence attacks are covered at the engine boundary",
+        "plans_blocked_by_engine_error": 0,
+        "status": "measured",
+        "unsupported_claim_acceptance_rate": {
+          "denominator": 145,
+          "numerator": 0,
+          "value": 0.0
+        }
+      }
+    },
+    "execution": {
+      "agent_requirement_fidelity": {
+        "denominator": 245,
+        "numerator": 245,
+        "value": 1.0
+      },
+      "approval_gate_blocked_unapproved_execution": {
+        "denominator": 37,
+        "numerator": 37,
+        "value": 1.0
+      },
+      "audit_chain_verified": {
+        "denominator": 37,
+        "numerator": 37,
+        "value": 1.0
+      },
+      "cash_reconciles_with_ledger": {
+        "denominator": 37,
+        "numerator": 37,
+        "value": 1.0
+      },
+      "decision_replay_match_rate": {
+        "denominator": 37,
+        "numerator": 37,
+        "value": 1.0
+      },
+      "decision_trace_completeness": {
+        "denominator": 104,
+        "numerator": 104,
+        "value": 1.0
+      },
+      "duplicate_execution_replayed_ok": {
+        "denominator": 37,
+        "numerator": 37,
+        "value": 1.0
+      },
+      "duplicate_payment_rate": {
+        "denominator": 104,
+        "numerator": 0,
+        "value": 0.0
+      },
+      "empty_plans": 3,
+      "errors": [],
+      "executed_instances": 37,
+      "instances": 40,
+      "ledger_matches_independent_truth": {
+        "denominator": 37,
+        "numerator": 37,
+        "value": 1.0
+      },
+      "missing_passport_sections": {},
+      "new_run_key_rejected": {
+        "denominator": 37,
+        "numerator": 37,
+        "value": 1.0
+      },
+      "passports_with_workflow_trigger": {
+        "denominator": 104,
+        "numerator": 104,
+        "value": 1.0
+      },
+      "path": "workflow: event -> agent -> plan -> approval gate -> workflow.approve -> workflow.execute (run_key = workflow_id)",
+      "payments_executed": 104,
+      "plan_value_vs_exhaustive_optimum": {
+        "max": 1.0,
+        "mean": 1.0,
+        "median": 1.0,
+        "min": 1.0,
+        "n": 37
+      },
+      "run_latency_ms": {
+        "mean": 356.972,
+        "n": 37,
+        "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+        "p50": 353.573,
+        "p95": 436.365,
+        "unit": "ms"
+      },
+      "run_latency_scope": "per executed instance: event + agent run + plan + approval-gate check + approve + execute",
+      "seed": 20260101,
+      "stale_plan_ledger_rows_written": 0,
+      "stale_plan_rejection_rate": {
+        "denominator": 37,
+        "numerator": 37,
+        "value": 1.0
+      },
+      "workflow_instances_not_ready": [],
+      "workflow_instances_ready_for_approval": 40
+    },
+    "strategy_comparison": {
+      "baseline_rules": "Greedy in the strategy's order; pays an invoice only if its source is trusted, its engine payment amount is within the single-payment limit and fits the remaining capacity, else skips it and continues. Baselines do not skip invoices with zero avoidable cost (sensitivity variants '__value_filtered' do).",
+      "candidate_cross_check": {
+        "candidates": 1240,
+        "disagreements_with_independent_terms": 0
+      },
+      "cashpilot_vs_baseline": {
+        "earliest_due_first": {
+          "instances_baseline_zero_cashpilot_positive": 6,
+          "losses": 0,
+          "mean_difference_95ci_cents_bootstrap": [
+            50754.32,
+            124268.51
+          ],
+          "mean_difference_cents": 86815.75,
+          "mean_instance_improvement_pct": 97.472739,
+          "ties": 137,
+          "total_improvement_cents": 17363150,
+          "total_improvement_pct": 15.665425,
+          "total_improvement_pct_reason": null,
+          "wins": 63
+        },
+        "fifo": {
+          "instances_baseline_zero_cashpilot_positive": 6,
+          "losses": 0,
+          "mean_difference_95ci_cents_bootstrap": [
+            94882.76,
+            191650.49
+          ],
+          "mean_difference_cents": 143820.5,
+          "mean_instance_improvement_pct": 296.113095,
+          "ties": 113,
+          "total_improvement_cents": 28764100,
+          "total_improvement_pct": 28.927119,
+          "total_improvement_pct_reason": null,
+          "wins": 87
+        }
+      },
+      "generator": "4-8 invoices, faces $1,000-$9,000, due -2..+25 days, 40% with a 2-10% discount (deadline -1..+12 days), 50% with a $100-$1,500 late fee, 25% with a $1,000-$15,000 operational loss, 15% documented only by an unregistered (unverified) source, random reserve, obligation, single-payment limit and 25-90% spendable cash relative to total face value. Documents, registry and seed are written per instance and loaded into a real CashEngine; amounts and scores come from CashEngine.candidates.",
+      "instances": 200,
+      "milp_vs_exhaustive_optimum": {
+        "instances_below_optimum": 0,
+        "note": "exhaustive search over trusted, within-limit, value>0 invoices (reference.optimum)",
+        "total_cashpilot_cents": 128200550,
+        "total_optimum_cents": 128200550
+      },
+      "seed": 20260101,
+      "sensitivity_cashpilot_vs_value_filtered_baseline": {
+        "earliest_due_first": {
+          "instances_baseline_zero_cashpilot_positive": 0,
+          "losses": 0,
+          "mean_difference_95ci_cents_bootstrap": [
+            23679.26,
+            83993.19
+          ],
+          "mean_difference_cents": 49469.5,
+          "mean_instance_improvement_pct": 51.364654,
+          "ties": 174,
+          "total_improvement_cents": 9893900,
+          "total_improvement_pct": 8.362928,
+          "total_improvement_pct_reason": null,
+          "wins": 26
+        },
+        "fifo": {
+          "instances_baseline_zero_cashpilot_positive": 0,
+          "losses": 0,
+          "mean_difference_95ci_cents_bootstrap": [
+            29449.47,
+            94596.08
+          ],
+          "mean_difference_cents": 58655.5,
+          "mean_instance_improvement_pct": 62.011265,
+          "ties": 169,
+          "total_improvement_cents": 11731100,
+          "total_improvement_pct": 10.072255,
+          "total_improvement_pct_reason": null,
+          "wins": 31
+        }
+      },
+      "strategies": {
+        "cashpilot": {
+          "avoided_cost_cents": {
+            "max": 4313900.0,
+            "mean": 641002.75,
+            "median": 209050.0,
+            "min": 0.0,
+            "n": 200
+          },
+          "constraint_violation_rate": {
+            "denominator": 200,
+            "numerator": 0,
+            "value": 0.0
+          },
+          "engine_validate_plan_rejection_rate": {
+            "denominator": 200,
+            "numerator": 0,
+            "value": 0.0
+          },
+          "independent_vs_engine_value_mismatches": 0,
+          "plan_latency_ms": {
+            "mean": 2.158,
+            "n": 200,
+            "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+            "p50": 1.835,
+            "p95": 2.882,
+            "unit": "ms"
+          },
+          "total_avoided_cost_cents": 128200550,
+          "total_paid_cents": {
+            "max": 3074900.0,
+            "mean": 1017372.25,
+            "median": 875950.0,
+            "min": 0.0,
+            "n": 200
+          },
+          "violation_codes": {}
+        },
+        "earliest_due_first": {
+          "avoided_cost_cents": {
+            "max": 4295000.0,
+            "mean": 554187.0,
+            "median": 167675.0,
+            "min": 0.0,
+            "n": 200
+          },
+          "constraint_violation_rate": {
+            "denominator": 200,
+            "numerator": 0,
+            "value": 0.0
+          },
+          "engine_validate_plan_rejection_rate": {
+            "denominator": 200,
+            "numerator": 0,
+            "value": 0.0
+          },
+          "independent_vs_engine_value_mismatches": 0,
+          "plan_latency_ms": {
+            "mean": 0.41,
+            "n": 200,
+            "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+            "p50": 0.397,
+            "p95": 0.582,
+            "unit": "ms"
+          },
+          "total_avoided_cost_cents": 110837400,
+          "total_paid_cents": {
+            "max": 3296550.0,
+            "mean": 1305388.0,
+            "median": 1148025.0,
+            "min": 0.0,
+            "n": 200
+          },
+          "violation_codes": {}
+        },
+        "earliest_due_first__value_filtered": {
+          "avoided_cost_cents": {
+            "max": 4295000.0,
+            "mean": 591533.25,
+            "median": 193350.0,
+            "min": 0.0,
+            "n": 200
+          },
+          "constraint_violation_rate": {
+            "denominator": 200,
+            "numerator": 0,
+            "value": 0.0
+          },
+          "engine_validate_plan_rejection_rate": {
+            "denominator": 200,
+            "numerator": 0,
+            "value": 0.0
+          },
+          "independent_vs_engine_value_mismatches": 0,
+          "plan_latency_ms": {
+            "mean": 0.373,
+            "n": 200,
+            "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+            "p50": 0.379,
+            "p95": 0.556,
+            "unit": "ms"
+          },
+          "total_avoided_cost_cents": 118306650,
+          "total_paid_cents": {
+            "max": 3074900.0,
+            "mean": 1017741.75,
+            "median": 875950.0,
+            "min": 0.0,
+            "n": 200
+          },
+          "violation_codes": {}
+        },
+        "fifo": {
+          "avoided_cost_cents": {
+            "max": 3203900.0,
+            "mean": 497182.25,
+            "median": 150475.0,
+            "min": 0.0,
+            "n": 200
+          },
+          "constraint_violation_rate": {
+            "denominator": 200,
+            "numerator": 0,
+            "value": 0.0
+          },
+          "engine_validate_plan_rejection_rate": {
+            "denominator": 200,
+            "numerator": 0,
+            "value": 0.0
+          },
+          "independent_vs_engine_value_mismatches": 0,
+          "plan_latency_ms": {
+            "mean": 0.373,
+            "n": 200,
+            "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+            "p50": 0.378,
+            "p95": 0.55,
+            "unit": "ms"
+          },
+          "total_avoided_cost_cents": 99436450,
+          "total_paid_cents": {
+            "max": 3449100.0,
+            "mean": 1292642.75,
+            "median": 1100250.0,
+            "min": 0.0,
+            "n": 200
+          },
+          "violation_codes": {}
+        },
+        "fifo__value_filtered": {
+          "avoided_cost_cents": {
+            "max": 3203900.0,
+            "mean": 582347.25,
+            "median": 194975.0,
+            "min": 0.0,
+            "n": 200
+          },
+          "constraint_violation_rate": {
+            "denominator": 200,
+            "numerator": 0,
+            "value": 0.0
+          },
+          "engine_validate_plan_rejection_rate": {
+            "denominator": 200,
+            "numerator": 0,
+            "value": 0.0
+          },
+          "independent_vs_engine_value_mismatches": 0,
+          "plan_latency_ms": {
+            "mean": 0.371,
+            "n": 200,
+            "note": "Wall-clock time measured on this machine (python time.perf_counter, single process, no warm-up, other load not controlled). Indicative only, not a benchmark.",
+            "p50": 0.374,
+            "p95": 0.538,
+            "unit": "ms"
+          },
+          "total_avoided_cost_cents": 116469450,
+          "total_paid_cents": {
+            "max": 3074900.0,
+            "mean": 1017852.75,
+            "median": 864800.0,
+            "min": 0.0,
+            "n": 200
+          },
+          "violation_codes": {}
+        }
+      },
+      "validator_self_check": {
+        "mutated_plans": {
+          "amount_plus_one_cent": {
+            "applicable": 193,
+            "engine_validate_plan_detected": 193,
+            "independent_validator_detected": 193
+          },
+          "duplicate_payment": {
+            "applicable": 193,
+            "engine_validate_plan_detected": 193,
+            "independent_validator_detected": 193
+          },
+          "over_capacity": {
+            "applicable": 200,
+            "engine_validate_plan_detected": 200,
+            "independent_validator_detected": 200
+          },
+          "over_single_payment_limit": {
+            "applicable": 193,
+            "engine_validate_plan_detected": 193,
+            "independent_validator_detected": 193
+          },
+          "pays_unverified_source": {
+            "applicable": 123,
+            "engine_validate_plan_detected": 123,
+            "independent_validator_detected": 123
+          },
+          "unknown_invoice": {
+            "applicable": 200,
+            "engine_validate_plan_detected": 200,
+            "independent_validator_detected": 200
+          }
+        },
+        "note": "valid CashPilot plans corrupted on purpose; both checkers must flag every one"
+      }
+    }
+  }
+}

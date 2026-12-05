@@ -1,0 +1,49 @@
+{
+  "label": "SYNTHETIC ASSUMPTIONS. Every number in this file is a fixed, invented planning input for a sandbox demo. None of it comes from an LLM, a bank, or a real customer.",
+  "horizon_days": 7,
+  "currency": "USD, integer cents",
+  "scenarios": {
+    "optimistic": {
+      "description": "Every expected receipt arrives on its expected day in full.",
+      "receipt_adjustments": {
+        "high": {"haircut_pct": 0, "delay_days": 0},
+        "medium": {"haircut_pct": 0, "delay_days": 0},
+        "low": {"haircut_pct": 0, "delay_days": 0}
+      }
+    },
+    "base": {
+      "description": "Medium-confidence receipts arrive a day late and 10% short; low-confidence receipts arrive 3 days late and 50% short.",
+      "receipt_adjustments": {
+        "high": {"haircut_pct": 0, "delay_days": 0},
+        "medium": {"haircut_pct": 10, "delay_days": 1},
+        "low": {"haircut_pct": 50, "delay_days": 3}
+      }
+    },
+    "stress": {
+      "description": "High-confidence receipts slip a day and are 5% short; medium-confidence receipts arrive 3 days late and 30% short; low-confidence receipts never arrive.",
+      "receipt_adjustments": {
+        "high": {"haircut_pct": 5, "delay_days": 1},
+        "medium": {"haircut_pct": 30, "delay_days": 3},
+        "low": {"haircut_pct": 100, "delay_days": 0}
+      }
+    }
+  },
+  "receipts": [
+    {"id": "R-ACME", "label": "Acme Co. invoice payment (synthetic)", "amount_cents": 600000, "day": 1, "confidence": "medium"},
+    {"id": "R-GLOBEX", "label": "Globex retainer (synthetic)", "amount_cents": 300000, "day": 3, "confidence": "high"},
+    {"id": "R-INITECH", "label": "Initech milestone (synthetic)", "amount_cents": 500000, "day": 5, "confidence": "low"}
+  ],
+  "obligations": [
+    {"id": "O-PAYROLL", "label": "Payroll run (synthetic)", "amount_cents": 400000, "day": 2, "mandatory": true},
+    {"id": "O-INSURANCE", "label": "Insurance premium (synthetic)", "amount_cents": 120000, "day": 5, "mandatory": true}
+  ],
+  "assumptions": [
+    "Day 0 is the service's as-of date; the horizon covers days 0 to 6.",
+    "Opening cash, the minimum reserve and any protected upcoming obligation come from the live treasury state, not from this file.",
+    "Receipt confidence labels and the per-scenario haircut and delay percentages are fixed synthetic assumptions, not forecasts.",
+    "Mandatory obligations are paid on their day in every scenario and reduce cash.",
+    "Invoice terms (due date, discount, late fee, operational loss) come only from verified or corroborated document evidence.",
+    "Within a day, receipts are credited before payments; the reserve test uses the end-of-day balance."
+  ],
+  "uncertainty": "Receipt timing and size are assumptions, not predictions. A schedule that is feasible in all three scenarios is only robust against these three cases, not against every possible outcome."
+}
