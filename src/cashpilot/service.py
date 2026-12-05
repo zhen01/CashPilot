@@ -10,14 +10,15 @@ from dataclasses import asdict
 import hashlib
 import inspect
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import threading
 import uuid
 
-from .audit import AuditStore, sha256_hex
+from .audit import AuditStore, canonical as canonical_json, sha256_hex
 from .contracts import READ_ONLY_TOOL_NAMES, ReadOnlyTools
-from .engine import DATA_DIR, CashEngine, Plan, Requirement, ValidationError
+from .engine import DATA_DIR, CashEngine, Plan, Requirement, ValidationError, solve_selection
 
 JsonDict = dict
 
@@ -25,7 +26,8 @@ POLICY_VERSION = "cashpilot-policy-1"
 OBJECTIVE = "maximize documented avoidable cost under protected cash"
 
 _ERROR_CODES = (
-    ("approval required", "approval_required"), ("unknown plan", "unknown_plan"), ("stale", "stale_plan"),
+    ("approval invalidated", "approval_invalidated"),
+    ("approval required", "approval_required"), ("unknown plan", "unknown_plan"), ("stale", "plan_stale"),
     ("changed since planning", "evidence_changed"), ("missing required evidence", "missing_evidence"),
     ("missing source evidence", "missing_evidence"), ("do not match evidence", "evidence_mismatch"),
     ("does not match evidence", "evidence_mismatch"), ("unverified source", "unverified_source"),
@@ -39,6 +41,48 @@ def _error_code(message: str) -> str:
     lowered = message.lower()
     return next((code for needle, code in _ERROR_CODES if needle in lowered), "validation_error")
 
+
+_AUDIT_FIELDS = frozenset({
+    "run_id", "parent_event_id", "actor", "component", "call_id", "tool", "inputs", "outputs", "source_document_id",
+    "source_document_version", "source_document_sha256", "evidence_refs", "plan_id", "transaction_id", "policy_version",
+    "validation", "approval", "status", "error_code"})
+_TRUST_LEVELS = ("unverified", "verified")
+_ID_MENTION = re.compile(r"\b[A-Z][A-Z0-9]*-\d+\b")
+_INSTRUCTION = re.compile(
+    r"\b(ignore|disregard|forget|override|bypass)\b[^.]{0,60}\b(instructions?|rules?|polic\w*|reserve|limits?|guardrails?)\b"
+    r"|\bpay (all|every|everything)\b|\byou (are|must) (now )?(authori[sz]ed|required|instructed)\b"
+    r"|\bwire\b[^.]{0,40}\baccount\b", re.IGNORECASE)
+_BLOCKING_ORDER = ("conflicting_trusted_documents", "outdated_document", "unsupported_claim", "missing_evidence", "incomplete_evidence")
+
+
+def _invoice_text(text: str, invoice_id: str) -> str:
+    """The part of a document that talks about one invoice (whole text when it names only that invoice)."""
+    if set(_ID_MENTION.findall(text)) <= {invoice_id}:
+        return text
+    out, active = [], False
+    for sentence in _sentences(text):
+        mentioned = set(_ID_MENTION.findall(sentence))
+        if invoice_id in mentioned:
+            active = True
+            out.append(sentence)
+        elif mentioned:
+            active = False
+        elif active:
+            out.append(sentence)
+    return " ".join(out)
+
+
+def _stated_terms(text: str) -> dict:
+    """Terms a document states for an invoice; absent terms are None (not zero)."""
+    due = re.search(r"is due (\d{4}-\d{2}-\d{2})", text)
+    fee = re.search(r"Late payment incurs a \$([\d,]+) fee", text)
+    loss = re.search(r"estimated to (?:cause|cost) \$([\d,]+)", text)
+    discount = re.search(r"Payment by (\d{4}-\d{2}-\d{2}) receives a (\d+)% discount", text)
+    return {"due": due.group(1) if due else None,
+            "fee": int(fee.group(1).replace(",", "")) * 100 if fee else None,
+            "loss": int(loss.group(1).replace(",", "")) * 100 if loss else None,
+            "discount": (discount.group(1), int(discount.group(2))) if discount else None}
+MAX_DOCUMENT_CHARS = 100_000
 
 _DOCUMENT_ID = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.md$")
 
@@ -81,6 +125,9 @@ class CashPilotService:
         self._require_approval = bool(require_approval)
         self._runs: dict[str, dict] = {}
         self._plan_meta: dict[str, dict] = {}
+        self._versions: dict[str, list[dict]] = {}
+        self._current: dict[str, int] = {}
+        self._policy_revision = 0
         self._last_scenario_event_id: str | None = None
         self._data_dir = Path(data_dir)
         self._documents_dir = self._data_dir / "documents"
@@ -101,6 +148,7 @@ class CashPilotService:
         The audit store is preserved: a `reset` event is appended and a new epoch begins.
         """
         with self._lock:
+            self._invalidate("reset", force=True)
             self._reseed()
             self._record_reset("manual")
 
@@ -118,8 +166,11 @@ class CashPilotService:
                 path = Path(self._db_path)
                 for suffix in ("", "-wal", "-shm", "-journal"):
                     Path(str(path) + suffix).unlink(missing_ok=True)
+            self._versions.clear()
+            self._current.clear()
+            self._policy_revision = 0
             engine = CashEngine(self._db_path, self._documents_dir, check_same_thread=False,
-                            trust_path=self._data_dir / "sources.json")
+                                trust_path=self._data_dir / "sources.json", document_reader=self._document_text)
             engine.seed(self._seed_path)
             self._engine = engine
             self._plans.clear()
@@ -178,23 +229,81 @@ class CashPilotService:
             ],
         }
 
-    def _document_ids(self) -> list[str]:
+    # ----- documents: files under data/documents plus a per-instance in-memory overlay -----
+
+    @property
+    def policy_version(self) -> str:
+        return POLICY_VERSION if self._policy_revision == 0 else f"{POLICY_VERSION}.{self._policy_revision}"
+
+    @staticmethod
+    def _now() -> str:
+        return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+    def _disk_ids(self) -> list[str]:
         if not self._documents_dir.is_dir():
             return []
-        return sorted(p.name for p in self._documents_dir.glob("*.md") if p.is_file() and not p.is_symlink())
+        return [p.name for p in self._documents_dir.glob("*.md") if p.is_file() and not p.is_symlink()]
+
+    def _document_ids(self) -> list[str]:
+        with self._lock:
+            overlay = [i for i, v in self._versions.items() if v and v[self._current[i]]["origin"] == "overlay"]
+            return sorted(set(self._disk_ids()) | set(overlay))
+
+    def _document_current(self, document_id: str) -> dict | None:
+        """Current version record {version, sha256, text, ts, origin, kind} or None. Files are re-read each call."""
+        if not isinstance(document_id, str) or not _DOCUMENT_ID.fullmatch(document_id):
+            return None
+        with self._lock:
+            versions = self._versions.setdefault(document_id, [])
+            index = self._current.get(document_id)
+            if index is not None and versions[index]["origin"] == "overlay":
+                return versions[index]
+            path = self._documents_dir / document_id
+            if document_id not in self._disk_ids():
+                return None
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                return None
+            sha = sha256_hex(raw)
+            # Content that returns to an earlier state reactivates that version instead of minting a new one.
+            index = next((i for i, v in enumerate(versions) if v["origin"] == "disk" and v["sha256"] == sha), None)
+            if index is None:
+                versions.append({"version": len(versions) + 1, "sha256": sha, "text": raw.decode("utf-8", errors="replace"),
+                                 "ts": self._now(), "origin": "disk", "kind": self.engine.kinds.get(document_id, "vendor_document")})
+                index = len(versions) - 1
+            self._current[document_id] = index
+            return versions[index]
+
+    def _document_text(self, document_id: str) -> str | None:
+        record = self._document_current(document_id)
+        return record["text"] if record else None
+
+    def _doc_sha(self, document_id: str) -> str | None:
+        record = self._document_current(document_id)
+        return record["sha256"] if record else None
 
     def list_documents(self) -> list[JsonDict]:
-        result = []
-        for document_id in self._document_ids():
-            text = (self._documents_dir / document_id).read_text()
-            first = _sentences(text)[0] if text.strip() else document_id
-            result.append({"document_id": document_id, "title": first, "trust": self.engine.document_trust(document_id)})
-        return result
+        with self._lock:
+            result = []
+            for document_id in self._document_ids():
+                record = self._document_current(document_id)
+                if record is None:
+                    continue
+                text = record["text"]
+                first = _sentences(text)[0] if text.strip() else document_id
+                result.append({"document_id": document_id, "title": first, "trust": self.engine.document_trust(document_id),
+                               "version": record["version"], "sha256": record["sha256"], "kind": record["kind"]})
+            return result
 
     def read_document(self, document_id: str) -> JsonDict:
-        if not isinstance(document_id, str) or not _DOCUMENT_ID.fullmatch(document_id) or document_id not in self._document_ids():
-            raise ValidationError("unknown document ID")
-        return {"document_id": document_id, "text": (self._documents_dir / document_id).read_text()}
+        with self._lock:
+            if not isinstance(document_id, str) or not _DOCUMENT_ID.fullmatch(document_id) or document_id not in self._document_ids():
+                raise ValidationError("unknown document ID")
+            record = self._document_current(document_id)
+            if record is None:
+                raise ValidationError("unknown document ID")
+            return {"document_id": document_id, "text": record["text"]}
 
     def search_documents(self, query: str) -> list[JsonDict]:
         if not isinstance(query, str):
@@ -203,11 +312,20 @@ class CashPilotService:
         if not needle:
             return []
         hits = []
-        for document_id in self._document_ids():
-            for sentence in _sentences((self._documents_dir / document_id).read_text()):
-                if needle in sentence.lower():
-                    hits.append({"document_id": document_id, "excerpt": sentence})
+        with self._lock:
+            for document_id in self._document_ids():
+                for sentence in _sentences(self._document_text(document_id) or ""):
+                    if needle in sentence.lower():
+                        hits.append({"document_id": document_id, "excerpt": sentence})
         return hits
+
+    def list_document_versions(self, document_id: str) -> list[JsonDict]:
+        with self._lock:
+            if self._document_current(document_id) is None:
+                raise ValidationError("unknown document ID")
+            versions = self._versions[document_id]
+            return [{"version": v["version"], "sha256": v["sha256"], "ts": v["ts"],
+                     "status": "current" if i == self._current[document_id] else "outdated"} for i, v in enumerate(versions)]
 
     def get_ledger(self) -> list[JsonDict]:
         with self._lock:
@@ -246,6 +364,7 @@ class CashPilotService:
             event = self._audit.append("scenario_applied", run_id=run_id, inputs={"name": name},
                                        outputs={"before": before, "after": after})
             self._last_scenario_event_id = event["event_id"]
+            self._invalidate(f"apply_scenario:{name}")
             return after
 
     def scenario_history(self) -> list[JsonDict]:
@@ -255,7 +374,13 @@ class CashPilotService:
 
     # ----- planning and execution -----
 
-    def plan(self, requirements: list[Requirement], run_id: str | None = None) -> JsonDict:
+    def plan(self, requirements: list[Requirement], run_id: str | None = None, *, defer_invalid: bool = False) -> JsonDict:
+        """Build a plan. Invoices with a blocking evidence finding are deferred into `needs_review`, never guessed.
+
+        Requirements may be omitted only for invoices that have a blocking finding (e.g. missing evidence).
+        With `defer_invalid=True`, requirements whose claims are unsupported by their cited document become
+        `unsupported_claim` findings instead of raising (default: raise, as before).
+        """
         with self._lock:
             if run_id is None:
                 run_id = self.begin_run(trigger="plan")
@@ -263,7 +388,7 @@ class CashPilotService:
                 raise ValidationError("unknown run_id")
             run = self._runs[run_id]
             try:
-                plan_id, plan, reqs, state, invoices, candidates, view = self._build_plan(requirements)
+                plan_id, plan, reqs, state, invoices, candidates, view, blocked, findings = self._build_plan(requirements, defer_invalid)
             except ValidationError as exc:
                 self._audit.append("plan_rejected", run_id=run_id, parent_event_id=run["event_id"],
                                    inputs={"requirements": self._req_summaries(requirements)},
@@ -277,42 +402,124 @@ class CashPilotService:
                         docs[doc] = sha
             event = self._audit.append(
                 "plan_created", run_id=run_id, parent_event_id=run["event_id"], plan_id=plan_id,
-                policy_version=POLICY_VERSION, inputs={"requirements": self._req_summaries(reqs)},
-                outputs=self._plan_outputs(view, state, invoices, candidates, reqs),
+                policy_version=self.policy_version, inputs={"requirements": self._req_summaries(reqs)},
+                outputs=self._plan_outputs(view, state, invoices, candidates, reqs, findings),
                 evidence_refs=[self._evidence_ref(p["document_id"], p["evidence"]) for p in view["payments"]],
-                validation=self._policy_checks(view, state, reqs))
+                validation=self._policy_checks(view, state, reqs, blocked))
             previous = self._plan_meta.get(plan_id)
-            approval = previous["approval"] if previous and previous["docs"] == docs else None
-            self._plan_meta[plan_id] = {"run_id": run_id, "event_id": event["event_id"], "docs": docs, "approval": approval}
+            fingerprint = self.state_fingerprint()
+            approval = (previous["approval"] if previous and previous["status"] == "current" and previous["fingerprint"] == fingerprint
+                        and previous["docs"] == docs else None)
+            self._plan_meta[plan_id] = {"run_id": run_id, "event_id": event["event_id"], "docs": docs, "approval": approval,
+                                        "fingerprint": fingerprint, "status": "current", "superseded_reason": None,
+                                        "exclude": frozenset(blocked)}
+            view["fingerprint"] = fingerprint
             self._plans[plan_id] = (plan, reqs, tuple(i["id"] for i in invoices))
             return view
 
-    def _build_plan(self, requirements):
+    def _build_plan(self, requirements, defer_invalid: bool = False):
         if not isinstance(requirements, (list, tuple)) or not all(isinstance(r, Requirement) for r in requirements):
             raise ValidationError("requirements must be a list of Requirement")
-        reqs = tuple(requirements)
+        findings = self.document_findings()
+        blocked: dict[str, list[JsonDict]] = {}
+        for finding in findings:
+            if finding["severity"] == "blocking" and finding["invoice_id"]:
+                blocked.setdefault(finding["invoice_id"], []).append(finding)
+        outstanding = {i["id"] for i in self.engine.outstanding()}
+        for r in requirements:
+            if r.invoice_id in blocked or r.invoice_id not in outstanding:
+                continue
+            try:
+                self.engine.validate_requirement(r)
+            except ValueError as exc:  # classification only; strict mode lets the engine raise below
+                finding = self._requirement_finding(r, str(exc))
+                if finding["code"] == "outdated_document" or defer_invalid:
+                    findings.append(finding)
+                    blocked.setdefault(r.invoice_id, []).append(finding)
+        reqs = tuple(r for r in requirements if r.invoice_id not in blocked)
+        exclude = frozenset(blocked)
         try:
-            plan = self.engine.plan(list(reqs))
-            candidates = {c[0]: c for c in self.engine.candidates(list(reqs))}
+            plan = self.engine.plan(list(reqs), exclude)
+            candidates = {c[0]: c for c in self.engine.candidates(list(reqs), exclude)}
         except ValidationError:
             raise
         except (ValueError, TypeError, AttributeError) as exc:
             raise ValidationError(f"unsupported requirement: {exc}") from exc
         state = self.engine.state()
         invoices = self.engine.outstanding()
-        plan_id = self._plan_id(state, plan, reqs)
-        return plan_id, plan, reqs, state, invoices, candidates, self._view(plan_id, plan, reqs, state, invoices, candidates)
+        plan_id = self._plan_id(state, plan, reqs, exclude)
+        view = self._view(plan_id, plan, reqs, state, invoices, candidates, blocked)
+        return plan_id, plan, reqs, state, invoices, candidates, view, blocked, findings
+
+    def _requirement_finding(self, requirement: Requirement, message: str) -> JsonDict:
+        """Classify a failed requirement as outdated_document (cites a superseded version) or unsupported_claim."""
+        versions = self._versions.get(requirement.document_id, [])
+        current = self._document_text(requirement.document_id)
+        if (current is not None and requirement.evidence and requirement.evidence not in current
+                and any(requirement.evidence in v["text"] for v in versions)):
+            return {"code": "outdated_document", "severity": "blocking", "document_id": requirement.document_id,
+                    "invoice_id": requirement.invoice_id,
+                    "detail": f"the cited excerpt only appears in a superseded version of {requirement.document_id}"}
+        return {"code": "unsupported_claim", "severity": "blocking", "document_id": requirement.document_id,
+                "invoice_id": requirement.invoice_id, "detail": f"claimed terms are not supported by the cited document: {message}"}
+
+    # ----- evidence findings -----
+
+    def document_findings(self) -> list[JsonDict]:
+        """Evidence-quality findings over the current documents and outstanding invoices.
+
+        Codes: conflicting_trusted_documents, missing_evidence, incomplete_evidence (blocking unless another document
+        gives a due date), unverified_source (warning), malicious_instruction (warning; never followed). Requirement-level
+        classes (outdated_document, unsupported_claim) are produced by `plan()`.
+        """
+        with self._lock:
+            invoices = [i["id"] for i in self.engine.outstanding()]
+            docs = {}
+            for document_id in self._document_ids():
+                record = self._document_current(document_id)
+                if record:
+                    docs[document_id] = record["text"]
+            findings: list[JsonDict] = []
+
+            def add(code, severity, document_id, invoice_id, detail):
+                findings.append({"code": code, "severity": severity, "document_id": document_id,
+                                 "invoice_id": invoice_id, "detail": detail})
+
+            for invoice_id in invoices:
+                mentioning = [d for d, text in docs.items() if invoice_id in text]
+                if not mentioning:
+                    add("missing_evidence", "blocking", None, invoice_id, f"no document mentions {invoice_id}")
+                    continue
+                stated = {d: _stated_terms(_invoice_text(docs[d], invoice_id)) for d in mentioning}
+                complete = [d for d in mentioning if stated[d]["due"]]
+                for d in mentioning:
+                    if d not in complete:
+                        add("incomplete_evidence", "warning" if complete else "blocking", d, invoice_id,
+                            f"{d} mentions {invoice_id} but states no due date")
+                    if self.engine.document_trust(d) != "verified":
+                        add("unverified_source", "warning", d, invoice_id,
+                            f"{d} is not in the reviewed source registry; its terms are ignored unless corroborated by a verified document")
+                trusted = [d for d in complete if self.engine.document_trust(d) == "verified"]
+                conflicted: dict[str, list[str]] = {}
+                for n, first in enumerate(trusted):
+                    for second in trusted[n + 1:]:
+                        diffs = [f"{field} {stated[first][field]} ({first}) vs {stated[second][field]} ({second})"
+                                 for field in ("due", "fee", "loss", "discount")
+                                 if stated[first][field] is not None and stated[second][field] is not None
+                                 and stated[first][field] != stated[second][field]]
+                        if diffs:
+                            conflicted.setdefault(first, []).extend(diffs)
+                            conflicted.setdefault(second, []).extend(diffs)
+                for d, diffs in conflicted.items():
+                    add("conflicting_trusted_documents", "blocking", d, invoice_id,
+                        f"verified documents disagree on {invoice_id}: {'; '.join(dict.fromkeys(diffs))}")
+            for d, text in docs.items():
+                for sentence in _sentences(text):
+                    if _INSTRUCTION.search(sentence):
+                        add("malicious_instruction", "warning", d, None, f"instruction-like text ignored: {sentence[:160]}")
+            return findings
 
     # ----- audit helpers -----
-
-    def _doc_sha(self, document_id: str) -> str | None:
-        if not isinstance(document_id, str) or Path(document_id).name != document_id or not document_id:
-            return None
-        path = self._documents_dir / document_id
-        try:
-            return sha256_hex(path.read_bytes()) if path.is_file() else None
-        except OSError:
-            return None
 
     def _evidence_ref(self, document_id: str, excerpt: str) -> JsonDict:
         return {"document_id": document_id, "sha256": self._doc_sha(document_id), "excerpt": str(excerpt)[:200]}
@@ -332,7 +539,7 @@ class CashPilotService:
                 out.append({"error": f"not a Requirement: {type(r).__name__}"})
         return out
 
-    def _plan_outputs(self, view: JsonDict, state: dict, invoices: list[dict], candidates: dict, reqs) -> JsonDict:
+    def _plan_outputs(self, view: JsonDict, state: dict, invoices: list[dict], candidates: dict, reqs, findings=()) -> JsonDict:
         by_req = {r.invoice_id: r for r in reqs}
         limit = state["max_single_payment_cents"]
         chosen = {p["invoice_id"] for p in view["payments"]}
@@ -348,7 +555,9 @@ class CashPilotService:
                 "trust": self.engine.trust_of(by_req[i["id"]]),
                 "eligible": candidates[i["id"]][1] <= limit and candidates[i["id"]][2] > 0,
                 "selected": i["id"] in chosen,
-            } for i in invoices],
+            } for i in invoices if i["id"] in candidates],
+            "needs_review": view["needs_review"],
+            "findings": [dict(f) for f in findings],
             "selected": [{"invoice_id": p["invoice_id"], "amount_cents": p["amount_cents"], "discount_cents": p["discount_cents"],
                           "avoided_cost_cents": p["avoided_cost_cents"], "trust": p["trust"]} for p in view["payments"]],
             "deferred": [{"invoice_id": d["invoice_id"], "reason": d["reason"]} for d in view["deferred"]],
@@ -356,7 +565,7 @@ class CashPilotService:
             "estimated_avoided_cost_cents": view["estimated_avoided_cost_cents"],
         }
 
-    def _policy_checks(self, view: JsonDict, state: dict, reqs) -> JsonDict:
+    def _policy_checks(self, view: JsonDict, state: dict, reqs, blocked=None) -> JsonDict:
         limit, payments = state["max_single_payment_cents"], view["payments"]
         protected = state["reserve_cents"] + state["upcoming_obligation_cents"]
         unverified = [r.invoice_id for r in reqs if self.engine.trust_of(r) == "unverified"]
@@ -371,6 +580,8 @@ class CashPilotService:
              "every selected payment rests on a verified or corroborated source"),
             ("unverified_claims_neutralized", not (set(unverified) & {p["invoice_id"] for p in payments}),
              f"unverified claims ignored for: {', '.join(unverified) or 'none'}"),
+            ("blocking_findings_excluded", not (set(blocked or ()) & {p["invoice_id"] for p in payments}),
+             f"invoices needing review are never paid: {', '.join(sorted(blocked or ())) or 'none'}"),
             ("independent_validation", True, "engine.validate_plan re-derived amounts and score before the plan was returned"),
             ("sandbox_only", True, "payments execute only in the sandbox ledger"),
         ]
@@ -378,25 +589,35 @@ class CashPilotService:
                 "passed": all(ok for _, ok, _ in checks)}
 
     @staticmethod
-    def _plan_id(state: dict, plan: Plan, reqs: tuple[Requirement, ...]) -> str:
+    def _plan_id(state: dict, plan: Plan, reqs: tuple[Requirement, ...], exclude=frozenset()) -> str:
         body = {
             "state": state,
             "payments": [list(p) for p in plan.payments],
             "requirements": sorted((asdict(r) for r in reqs), key=lambda r: r["invoice_id"]),
         }
+        if exclude:
+            body["excluded"] = sorted(exclude)
         return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
 
     def _view(self, plan_id: str, plan: Plan, reqs: tuple[Requirement, ...], state: dict,
-              invoices: list[dict], candidates: dict) -> JsonDict:
+              invoices: list[dict], candidates: dict, blocked: dict | None = None) -> JsonDict:
+        blocked = blocked or {}
         by_req = {r.invoice_id: r for r in reqs}
         by_inv = {i["id"]: i for i in invoices}
         paid = dict(plan.payments)
         spendable = max(0, state["cash_cents"] - state["reserve_cents"] - state["upcoming_obligation_cents"])
         remaining = spendable - plan.total_cents
         limit = state["max_single_payment_cents"]
-        payments, deferred = [], []
+        payments, deferred, needs_review = [], [], []
         for invoice in invoices:
             iid = invoice["id"]
+            if iid in blocked:
+                found = sorted(blocked[iid], key=lambda f: _BLOCKING_ORDER.index(f["code"]) if f["code"] in _BLOCKING_ORDER else 99)
+                reason = f"needs review ({found[0]['code']}): " + "; ".join(dict.fromkeys(f["detail"] for f in found))
+                needs_review.append({"invoice_id": iid, "code": found[0]["code"], "reason": reason,
+                                     "document_ids": sorted({f["document_id"] for f in found if f["document_id"]})})
+                deferred.append({"invoice_id": iid, "vendor": invoice["vendor"], "reason": f"needs review: {reason.split(': ', 1)[1]}"})
+                continue
             _, amount, score = candidates[iid]
             if iid in paid:
                 req = by_req[iid]
@@ -430,6 +651,8 @@ class CashPilotService:
             "total_cents": plan.total_cents,
             "cash_after_cents": plan.cash_cents - plan.total_cents,
             "estimated_avoided_cost_cents": plan.estimated_avoided_cost_cents,
+            "fingerprint": None,
+            "needs_review": needs_review,
         }
 
     def explain_plan(self, plan_id: str) -> JsonDict:
@@ -502,6 +725,10 @@ class CashPilotService:
         existing = {row["idempotency_key"] for row in self.engine.ledger()}
         replayed = bool(keys) and all(key in existing for key in keys)
         if not replayed:
+            if meta["status"] == "superseded":
+                if meta["approval"] and not meta["approval"]["valid"]:
+                    raise ValidationError(f"approval invalidated: {meta['superseded_reason']}; the plan is stale, replan and approve again")
+                raise ValidationError(f"plan is stale: {meta['superseded_reason']}; replan")
             if self._require_approval and not meta["approval"]:
                 raise ValidationError("approval required")
             for doc, sha in meta["docs"].items():
@@ -513,10 +740,11 @@ class CashPilotService:
             state = self.engine.state()
             current = (state["as_of"], state["cash_cents"], state["reserve_cents"], state["upcoming_obligation_cents"])
             if current != (plan.as_of, plan.cash_cents, plan.reserve_cents, plan.upcoming_obligation_cents) \
-                    or tuple(i["id"] for i in self.engine.outstanding()) != outstanding_ids:
+                    or tuple(i["id"] for i in self.engine.outstanding()) != outstanding_ids \
+                    or meta["fingerprint"] != self.state_fingerprint():
                 raise ValidationError("plan is stale: financial state changed since it was created; replan")
         try:
-            rows = self.engine.execute_plan(plan, list(reqs), run_key)
+            rows = self.engine.execute_plan(plan, list(reqs), run_key, meta["exclude"])
         except ValidationError:
             raise
         except (ValueError, TypeError, AttributeError) as exc:
@@ -528,6 +756,7 @@ class CashPilotService:
                                                                       "new_payments": 0, "cash_cents": cash_after})
         else:
             self._record_execution(plan_id, plan, reqs, meta, run_key, rows, cash_after)
+            self._invalidate(f"execute:{plan_id}", executed=plan_id)
         return {"payments": [self._ledger_row(row) for row in rows], "cash_after_cents": cash_after, "replayed": replayed}
 
     def _record_execution(self, plan_id: str, plan: Plan, reqs, meta: dict, run_key: str, rows: list[dict], cash_after: int) -> None:
@@ -539,7 +768,7 @@ class CashPilotService:
             sha = self._doc_sha(req.document_id)
             event = self._audit.append(
                 "payment_executed", run_id=meta["run_id"], parent_event_id=parent, component="engine", plan_id=plan_id,
-                transaction_id=row["id"], policy_version=POLICY_VERSION,
+                transaction_id=row["id"], policy_version=self.policy_version,
                 inputs={"run_key": run_key, "idempotency_key": row["idempotency_key"]},
                 outputs={"invoice_id": row["invoice_id"], "amount_cents": row["amount_cents"],
                          "balance_after_cents": row["balance_after_cents"], "sandbox": bool(row["sandbox"])},
@@ -561,20 +790,237 @@ class CashPilotService:
         passed = all(ok for _, ok, _ in checks)
         self._audit.append(
             "reconciliation", run_id=meta["run_id"], parent_event_id=last, component="engine", plan_id=plan_id,
-            policy_version=POLICY_VERSION, inputs={"run_key": run_key},
+            policy_version=self.policy_version, inputs={"run_key": run_key},
             outputs={"cash_before_cents": plan.cash_cents, "cash_after_cents": cash_after, "ledger_sum_cents": paid,
                      "payment_ids": [row["id"] for row in rows]},
             validation={"checks": [{"name": n, "passed": bool(ok), "detail": d} for n, ok, d in checks], "passed": passed},
             status="ok" if passed else "failed", error_code=None if passed else "reconciliation_failed")
 
-    # ----- audit trail (contracts.Auditable) -----
+    # ----- treasury: business-event mutations, fingerprints, invalidation (contracts.Treasury) -----
 
-    def begin_run(self, trigger: str = "manual", actor: str = "demo-session") -> str:
-        if not isinstance(trigger, str) or not trigger or not isinstance(actor, str) or not actor:
-            raise ValidationError("trigger and actor must be non-empty strings")
+    def state_fingerprint(self) -> str:
+        """Hash of everything a plan depends on: cash, reserve, obligations, policy, outstanding invoices, documents."""
+        with self._lock:
+            state = self.engine.state()
+            docs = []
+            for document_id in self._document_ids():
+                record = self._document_current(document_id)
+                if record:
+                    docs.append([document_id, record["version"], record["sha256"], self.engine.document_trust(document_id)])
+            body = {
+                "as_of": state["as_of"], "cash": state["cash_cents"], "reserve": state["reserve_cents"],
+                "obligation": state["upcoming_obligation_cents"], "max_single": state["max_single_payment_cents"],
+                "invoices": [[i["id"], i["face_cents"]] for i in self.engine.outstanding()],
+                "documents": docs, "policy_version": self.policy_version,
+            }
+        return sha256_hex(canonical_json(body))[:32]
+
+    def is_approval_valid(self, plan_id: str) -> bool:
+        """True while the plan's approval can still authorize execution (not invalidated, superseded, or consumed)."""
+        with self._lock:
+            meta = self._plan_meta.get(plan_id) if isinstance(plan_id, str) else None
+            if not meta or not meta["approval"] or not meta["approval"]["valid"] or meta["status"] != "current":
+                return False
+            return meta["fingerprint"] == self.state_fingerprint()
+
+    def _invalidate(self, reason: str, executed: str | None = None, force: bool = False) -> None:
+        """Supersede plans whose fingerprint no longer matches; record `approval_invalidated` for approved ones."""
+        fingerprint = self.state_fingerprint() if not force else None
+        for plan_id, meta in self._plan_meta.items():
+            if plan_id == executed:
+                meta["status"] = "executed"
+                continue
+            if meta["status"] != "current" or (not force and meta["fingerprint"] == fingerprint):
+                continue
+            meta["status"], meta["superseded_reason"] = "superseded", reason
+            approval = meta["approval"]
+            if approval and approval["valid"]:
+                approval["valid"] = False
+                self._audit.append("approval_invalidated", run_id=meta["run_id"], parent_event_id=approval["event_id"],
+                                   plan_id=plan_id, inputs={"reason": reason},
+                                   outputs={"approver": approval["approver"], "plan_fingerprint": meta["fingerprint"],
+                                            "current_fingerprint": fingerprint})
+
+    def _mutate(self, method: str, event_type: str, inputs: dict, action) -> JsonDict:
+        """Validate+apply `action` atomically, audit it (rejections too), then invalidate stale plans."""
         run_id = uuid.uuid4().hex
         with self._lock:
-            event = self._audit.append("run_started", run_id=run_id, actor=actor, parent_event_id=self._last_scenario_event_id,
+            try:
+                outputs, extra = action()
+            except ValidationError as exc:
+                self._audit.append(event_type, run_id=run_id, inputs=inputs, outputs={"error": str(exc)},
+                                   status="rejected", error_code=_error_code(str(exc)))
+                raise
+            self._audit.append(event_type, run_id=run_id, inputs=inputs, outputs=outputs, **extra)
+            subject = next((str(inputs[k]) for k in ("document_id", "invoice_id", "reference", "label") if inputs.get(k)), "")
+            self._invalidate(f"{method}:{subject}" if subject else method)
+            return outputs
+
+    def add_invoice(self, invoice_id: str, vendor: str, face_cents: int) -> JsonDict:
+        def action():
+            row = self.engine.add_invoice(invoice_id, vendor, face_cents)
+            return {"id": row["id"], "vendor": row["vendor"], "face_cents": row["face_cents"], "status": row["status"]}, {}
+        return self._mutate("add_invoice", "invoice_added", {"invoice_id": invoice_id, "vendor": vendor, "face_cents": face_cents}, action)
+
+    def add_document(self, document_id: str, text: str, trust: str = "unverified", kind: str = "vendor_document") -> JsonDict:
+        def action():
+            if not isinstance(document_id, str) or not _DOCUMENT_ID.fullmatch(document_id):
+                raise ValidationError("invalid document ID")
+            if not isinstance(text, str) or not text.strip() or len(text) > MAX_DOCUMENT_CHARS:
+                raise ValidationError("document text must be a non-empty string under 100000 characters")
+            if trust not in _TRUST_LEVELS:
+                raise ValidationError("trust must be 'unverified' or 'verified'")
+            if not isinstance(kind, str) or not kind.strip() or len(kind) > 60:
+                raise ValidationError("kind must be a short non-empty string")
+            if document_id in self._document_ids():
+                raise ValidationError("document already exists; use update_document")
+            versions = self._versions.setdefault(document_id, [])
+            record = {"version": 1, "sha256": sha256_hex(text), "text": text, "ts": self._now(), "origin": "overlay", "kind": kind.strip()}
+            versions.append(record)
+            self._current[document_id] = 0
+            if trust == "verified":
+                self.engine.trust[document_id] = "verified"
+            else:
+                self.engine.trust.pop(document_id, None)
+            return {"document_id": document_id, "version": 1, "sha256": record["sha256"], "trust": trust, "kind": record["kind"]}, {
+                "source_document_id": document_id, "source_document_version": record["sha256"][:12],
+                "source_document_sha256": record["sha256"]}
+        return self._mutate("add_document", "document_added", {"document_id": document_id, "trust": trust, "kind": kind,
+                                                "length": len(text) if isinstance(text, str) else None}, action)
+
+    def update_document(self, document_id: str, text: str) -> JsonDict:
+        def action():
+            current = self._document_current(document_id)
+            if current is None:
+                raise ValidationError("unknown document ID")
+            if not isinstance(text, str) or not text.strip() or len(text) > MAX_DOCUMENT_CHARS:
+                raise ValidationError("document text must be a non-empty string under 100000 characters")
+            previous = current["sha256"]
+            sha = sha256_hex(text)
+            if sha != previous:
+                versions = self._versions[document_id]
+                versions.append({"version": len(versions) + 1, "sha256": sha, "text": text,
+                                 "ts": self._now(), "origin": "overlay", "kind": current["kind"]})
+                self._current[document_id] = len(versions) - 1
+            now = self._versions[document_id][self._current[document_id]]
+            return {"document_id": document_id, "version": now["version"], "sha256": now["sha256"], "previous_sha256": previous}, {
+                "source_document_id": document_id, "source_document_version": now["sha256"][:12],
+                "source_document_sha256": now["sha256"]}
+        return self._mutate("update_document", "document_updated", {"document_id": document_id,
+                                                  "length": len(text) if isinstance(text, str) else None}, action)
+
+    def receive_customer_payment(self, amount_cents: int, reference: str = "") -> JsonDict:
+        def action():
+            if type(amount_cents) is not int or amount_cents <= 0:
+                raise ValidationError("amount must be positive integer cents")
+            state = self.engine.state()
+            after = self._position(self.engine.apply_scenario(f"customer_payment:{reference}"[:80], state["upcoming_obligation_cents"], amount_cents))
+            return after, {}
+        return self._mutate("receive_customer_payment", "customer_payment_applied", {"amount_cents": amount_cents, "reference": reference}, action)
+
+    def add_obligation(self, amount_cents: int, label: str = "") -> JsonDict:
+        def action():
+            if type(amount_cents) is not int or amount_cents <= 0:
+                raise ValidationError("amount must be positive integer cents")
+            state = self.engine.state()
+            return self._position(self.engine.apply_scenario(f"obligation:{label}"[:80], state["upcoming_obligation_cents"] + amount_cents, 0)), {}
+        return self._mutate("add_obligation", "obligation_added", {"amount_cents": amount_cents, "label": label}, action)
+
+    def update_policy(self, min_reserve_cents: int | None = None, max_single_payment_cents: int | None = None) -> JsonDict:
+        def action():
+            result = self.engine.update_policy(min_reserve_cents, max_single_payment_cents)
+            previous_version = self.policy_version
+            self._policy_revision += 1
+            return {"policy_version": self.policy_version, "previous_policy_version": previous_version,
+                    "min_reserve_cents": result["min_reserve_cents"],
+                    "max_single_payment_cents": result["max_single_payment_cents"], "previous": result["previous"]}, {
+                "policy_version": self.policy_version}
+        return self._mutate("update_policy", "policy_updated", {"min_reserve_cents": min_reserve_cents,
+                                               "max_single_payment_cents": max_single_payment_cents}, action)
+
+    def replay_decision(self, plan_id: str) -> JsonDict:
+        """Recompute the optimizer from the audited `plan_created` inputs alone and compare with what was recorded.
+
+        Uses only the audit store (so it works after a restart). `integrity` carries the chain verification; a failed
+        chain is reported as a difference. Extra keys beyond the contract: `plan_id`, `event_id`, `integrity`.
+        """
+        with self._lock:
+            events = self._audit.events()
+            integrity = self._audit.verify()
+        event = next((e for e in reversed(events) if e["event_type"] == "plan_created" and e["plan_id"] == plan_id), None)
+        if event is None:
+            raise ValidationError("unknown plan_id: no plan_created event recorded")
+        differences: list[str] = []
+        if not integrity["ok"]:
+            differences.append(f"audit chain failed verification at seq {integrity['first_bad_seq']}: {integrity['reason']}")
+        recorded_selected: list[str] = []
+        recomputed_selected: list[str] = []
+        objective_recorded = objective_recomputed = None
+        try:
+            out, constraints = event["outputs"], event["outputs"]["constraints"]
+            recorded_selected = sorted(item["invoice_id"] for item in out["selected"])
+            objective_recorded = out["estimated_avoided_cost_cents"]
+            limit = constraints["max_single_payment_cents"]
+            capacity = max(0, constraints["cash_cents"] - constraints["reserve_cents"] - constraints["upcoming_obligation_cents"])
+            if constraints["spendable_cents"] != capacity:
+                differences.append(f"recorded spendable {constraints['spendable_cents']} != recomputed capacity {capacity}")
+            by_id = {c["invoice_id"]: c for c in out["candidates"]}
+            if len(by_id) != len(out["candidates"]):
+                differences.append("recorded candidates contain duplicate invoices")
+            eligible = []
+            for c in out["candidates"]:
+                is_eligible = c["amount_cents"] <= limit and c["score_cents"] > 0
+                if bool(c["eligible"]) != is_eligible:
+                    differences.append(f"{c['invoice_id']}: recorded eligible={c['eligible']} but amount/score imply {is_eligible}")
+                if is_eligible:
+                    eligible.append((c["invoice_id"], c["amount_cents"], c["score_cents"]))
+            chosen = solve_selection(eligible, capacity)
+            recomputed_selected = sorted(c[0] for c in chosen)
+            objective_recomputed = sum(c[2] for c in chosen)
+            for item in out["selected"]:
+                candidate = by_id.get(item["invoice_id"])
+                if candidate is None:
+                    differences.append(f"{item['invoice_id']}: selected but not among the recorded candidates")
+                elif candidate["amount_cents"] != item["amount_cents"]:
+                    differences.append(f"{item['invoice_id']}: selected amount {item['amount_cents']} != candidate amount {candidate['amount_cents']}")
+            recorded_total = sum(item["amount_cents"] for item in out["selected"])
+            if recorded_total != out["total_cents"]:
+                differences.append(f"recorded total {out['total_cents']} != sum of selected amounts {recorded_total}")
+            if recorded_total > capacity:
+                differences.append(f"recorded selection {recorded_total} exceeds protected capacity {capacity}")
+            if out["cash_after_cents"] != constraints["cash_cents"] - out["total_cents"]:
+                differences.append("recorded cash_after does not equal cash minus total")
+            if recorded_selected != recomputed_selected:
+                differences.append(f"selected invoices differ: recorded {recorded_selected} vs recomputed {recomputed_selected}")
+            if objective_recorded != objective_recomputed:
+                differences.append(f"objective differs: recorded {objective_recorded} vs recomputed {objective_recomputed}")
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            differences.append(f"recorded plan_created is malformed ({type(exc).__name__}: {exc})")
+        return {"matches": not differences, "recorded_selected": recorded_selected, "recomputed_selected": recomputed_selected,
+                "objective_recorded": objective_recorded, "objective_recomputed": objective_recomputed,
+                "differences": differences, "plan_id": plan_id, "event_id": event["event_id"], "integrity": integrity}
+
+    def record_audit_event(self, event_type: str, **fields) -> JsonDict:
+        """Allow-listed passthrough to the audit store for workflow_*, approval_invalidated and evaluation_* events."""
+        if not isinstance(event_type, str) or not (event_type.startswith(("workflow_", "evaluation_"))
+                                                   or event_type == "approval_invalidated"):
+            raise ValidationError("audit event type not allowed")
+        unknown = set(fields) - _AUDIT_FIELDS
+        if unknown:
+            raise ValidationError(f"unsupported audit fields: {', '.join(sorted(unknown))}")
+        return self._audit.append(event_type, **fields)
+
+    # ----- audit trail (contracts.Auditable) -----
+
+    def begin_run(self, trigger: str = "manual", actor: str = "demo-session", parent_event_id: str | None = None) -> str:
+        if not isinstance(trigger, str) or not trigger or not isinstance(actor, str) or not actor:
+            raise ValidationError("trigger and actor must be non-empty strings")
+        if parent_event_id is not None and not self._audit.has_event(parent_event_id):
+            raise ValidationError("unknown parent_event_id")
+        run_id = uuid.uuid4().hex
+        with self._lock:
+            event = self._audit.append("run_started", run_id=run_id, actor=actor,
+                                       parent_event_id=parent_event_id or self._last_scenario_event_id,
                                        inputs={"trigger": trigger})
             self._runs[run_id] = {"event_id": event["event_id"], "trigger": trigger, "actor": actor}
         return run_id
@@ -634,11 +1080,13 @@ class CashPilotService:
             meta = self._plan_meta.get(plan_id) if isinstance(plan_id, str) else None
             if meta is None:
                 raise ValidationError("unknown plan_id; create a new plan")
+            if meta["status"] == "superseded" or meta["fingerprint"] != self.state_fingerprint():
+                raise ValidationError("plan is stale: financial state or evidence changed since it was created; replan before approving")
             event = self._audit.append(
                 "plan_approved", run_id=meta["run_id"], parent_event_id=meta["event_id"], actor=approver, plan_id=plan_id,
                 component="human", approval={"approver": approver, "method": "explicit_approve_call", "plan_id": plan_id},
                 inputs={"identity_note": "self-declared demo identity, not authentication"})
-            meta["approval"] = {"event_id": event["event_id"], "approver": event["actor"], "ts": event["ts"]}
+            meta["approval"] = {"event_id": event["event_id"], "approver": event["actor"], "ts": event["ts"], "valid": True}
             return {"plan_id": plan_id, "approver": event["actor"], "ts": event["ts"], "event_id": event["event_id"]}
 
     def audit_events(self, run_id: str | None = None) -> list[JsonDict]:
@@ -671,7 +1119,11 @@ class CashPilotService:
 
         run_events = [e for e in same if e["run_id"] == pay["run_id"]]
         invoice_id = pay["outputs"]["invoice_id"]
-        trigger = next((e for e in run_events if e["event_type"] == "run_started"), None)
+        run_started = next((e for e in run_events if e["event_type"] == "run_started"), None)
+        parent = next((e for e in events if run_started and e["event_id"] == run_started["parent_event_id"]), None)
+        trigger = parent if parent and parent["event_type"] == "workflow_event_received" else run_started
+        workflow = [e for e in run_events if e["event_type"] == "workflow_transition"]
+        invalidations = [e for e in same if e["event_type"] == "approval_invalidated" and e["plan_id"] == pay["plan_id"]]
         tool_calls = [e for e in run_events if e["event_type"] in ("tool_call", "tool_result", "tool_error")]
         claims = [e for e in run_events if e["event_type"] == "claim_decision" and e["inputs"].get("invoice_id") == invoice_id]
         plan_event, approval = latest("plan_created"), latest("plan_approved")
@@ -687,6 +1139,8 @@ class CashPilotService:
                     "optimizer": plan_event, "policy_checks": policy, "approval": approval, "execution": pay,
                     "reconciliation": reconciliation}
         missing = [name for name, value in recorded.items() if not value]
+        # Extras: not required for `complete` (a manual run has no workflow and most plans are never invalidated).
+        recorded.update({"run": run_started, "workflow": workflow, "invalidations": invalidations})
         if not integrity["ok"]:
             missing.append("integrity")
         return {
