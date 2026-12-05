@@ -491,6 +491,8 @@ def render_event(event) -> None:
     ident = f"seq {event.get('seq', '-')} · event {_prefix(event.get('event_id'), 8)} · hash {_prefix(event.get('record_hash'), 12)}"
     st.caption(ident)
     meta = [f"{k}: {event[k]}" for k in _EVENT_META if event.get(k) not in (None, "", [], {})]
+    if event.get("epoch") is not None:
+        meta.append(f"epoch: {event['epoch']}")
     if event.get("source_document_id"):
         meta.append(f"document: {event['source_document_id']} (sha256 {_prefix(event.get('source_document_sha256'), 12)}"
                     f", version {event.get('source_document_version') or '-'})")
@@ -500,6 +502,14 @@ def render_event(event) -> None:
         if isinstance(ref, dict):
             st.text(f"evidence from {ref.get('document_id')} (sha256 {_prefix(ref.get('sha256'), 12)}):")
             st.code(str(ref.get("excerpt", "")), language=None)
+    # Derived sections (documents, policy checks) are shaped differently from raw events.
+    if event.get("document_id"):
+        st.text(f"document: {event['document_id']} (sha256 {_prefix(event.get('sha256'), 12)}, "
+                f"version {event.get('version') or '-'})")
+        if event.get("excerpt"):
+            st.code(str(event["excerpt"]), language=None)
+    if event.get("policy_version"):
+        st.text(f"policy version: {event['policy_version']}")
     payload = {k: event[k] for k in _EVENT_PAYLOAD if k != "evidence_refs" and event.get(k) not in (None, "", [], {})}
     if payload:
         st.json(payload, expanded=False)
@@ -517,6 +527,16 @@ def render_section(value) -> None:
         st.json(value, expanded=False)
     else:
         st.text(str(value))
+
+
+def _why_selected(optimizer, invoice_id):
+    """The optimizer's selection record for this invoice (from the recorded plan_created event)."""
+    outputs = optimizer.get("outputs") if isinstance(optimizer, dict) else None
+    selected = outputs.get("selected") if isinstance(outputs, dict) else None
+    if not isinstance(selected, list):
+        return None
+    mine = [c for c in selected if isinstance(c, dict) and c.get("invoice_id") == invoice_id]
+    return {"selected_for_this_invoice": mine or selected, "objective": outputs.get("objective")}
 
 
 def render_passport(pid, passport: dict) -> None:
@@ -538,8 +558,7 @@ def render_passport(pid, passport: dict) -> None:
         for key, title in PASSPORT_SECTIONS:
             value = recorded.get(key)
             if key == "why_selected" and value is None:
-                optimizer = recorded.get("optimizer")
-                value = optimizer.get("selected") if isinstance(optimizer, dict) and "selected" in optimizer else None
+                value = _why_selected(recorded.get("optimizer"), passport.get("invoice_id"))
             st.markdown(f"**{title}**")
             render_section(value)
     generated = passport.get("generated") or {}
@@ -625,8 +644,10 @@ def render_audit() -> None:
 
 def _reject_reason(event: dict) -> str:
     for source in (event.get("outputs"), event.get("inputs")):
-        if isinstance(source, dict) and source.get("reason"):
-            return str(source["reason"])[:200]
+        if isinstance(source, dict):
+            for k in ("reason", "error"):
+                if source.get(k):
+                    return str(source[k])[:200]
     checks = (event.get("validation") or {}).get("checks") or []
     failed = [c.get("detail") or c.get("name") for c in checks if isinstance(c, dict) and not c.get("passed", True)]
     return "; ".join(str(f) for f in failed)[:200]
