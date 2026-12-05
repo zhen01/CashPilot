@@ -567,8 +567,14 @@ def test_execution_failure_leaves_cash_unchanged_and_retry_is_idempotent(svc, wf
     assert failed["state"] == "failed" and failed["error"]["code"] == "execution_error"
     assert cash(svc) == start and svc.get_ledger() == []
     assert [h["to"] for h in failed["history"]][-2:] == ["executing", "failed"]
-    retried = wf.retry(view["workflow_id"])
-    assert retried["state"] == "completed" and calls == [view["workflow_id"]] * 2  # run_key = workflow_id both times
+    assert not svc.is_approval_valid(view["plan_id"])  # a failed workflow leaves no executable approval behind
+    retried = wf.retry(view["workflow_id"])  # re-plans; paying again needs a fresh, explicit approval
+    assert retried["state"] == "awaiting_authorization" and retried["approval"] is None
+    with pytest.raises(ValidationError, match="approval_required"):
+        wf.execute(view["workflow_id"])
+    wf.approve(view["workflow_id"], "alice")
+    assert wf.execute(view["workflow_id"])["state"] == "completed"
+    assert calls == [view["workflow_id"]] * 2  # run_key = workflow_id both times
     assert len(svc.get_ledger()) == 3 and cash(svc) == start - 1_335_000
     assert wf.execute(view["workflow_id"])["replayed"] is True
     assert len(svc.get_ledger()) == 3
@@ -755,3 +761,115 @@ def test_event_claiming_verified_trust_for_an_unknown_document_is_audited_with_t
     added = [e for e in svc.audit_events() if e["event_type"] == "document_added"][-1]
     assert added["inputs"]["trust"] == "unverified" and next(
         d["trust"] for d in svc.list_documents() if d["document_id"] == "plain.md") == "unverified"
+
+
+# ----- closing a workflow never leaves an executable approval at the service --------------------------------------
+
+def assert_nothing_executable(svc, plan_id, cash_before):
+    """The plan's approval is gone and a direct service.execute is refused with nothing paid."""
+    assert svc.is_approval_valid(plan_id) is False
+    with pytest.raises(ValidationError):
+        svc.execute(plan_id, "direct-bypass")
+    assert svc.get_ledger() == [] and cash(svc) == cash_before
+
+
+def approved_awaiting(wf):
+    view = go(wf, "customer_payment_received", {"amount_cents": 1_000, "reference": "a"})["workflow"]
+    wf.approve(view["workflow_id"], "alice")
+    assert wf._svc.is_approval_valid(view["plan_id"])
+    return view
+
+
+def test_payment_execution_failed_report_revokes_the_approval(svc, wf):
+    view = approved_awaiting(wf)
+    start = cash(svc)
+    go(wf, "payment_execution_failed", {"workflow_id": view["workflow_id"], "reason": "bank rejected"})
+    closed = wf.get_workflow(view["workflow_id"])
+    assert closed["state"] == "failed" and "approval revoked" in closed["history"][-1]["reason"]
+    assert_nothing_executable(svc, view["plan_id"], start)
+    assert "approval_revoked" in audit_types(svc)
+
+
+def test_rejecting_an_approved_workflow_revokes_the_approval(svc, wf):
+    view = approved_awaiting(wf)
+    start = cash(svc)
+    wf.reject(view["workflow_id"], "alice", "changed my mind")
+    assert wf.get_workflow(view["workflow_id"])["state"] == "rejected"
+    assert_nothing_executable(svc, view["plan_id"], start)
+
+
+def test_superseding_by_an_event_without_a_state_change_revokes_the_approval(svc, wf):
+    first = go(wf, "customer_payment_received", {"amount_cents": 1_000, "reference": "a"})["workflow"]
+    wf.approve(first["workflow_id"], "alice")
+    wf.execute(first["workflow_id"])  # completed; its payments are in the ledger
+    second = go(wf, "customer_payment_received", {"amount_cents": 2_000, "reference": "b"})["workflow"]
+    wf.approve(second["workflow_id"], "alice")
+    assert svc.is_approval_valid(second["plan_id"])
+    ledger, start = svc.get_ledger(), cash(svc)
+    # reporting a failure for the first workflow changes no financial state, but it supersedes the open one
+    go(wf, "payment_execution_failed", {"workflow_id": first["workflow_id"], "reason": "bank rejected"})
+    old = wf.get_workflow(second["workflow_id"])
+    assert old["state"] == "superseded" and "approval revoked" in old["history"][-1]["reason"]
+    assert svc.is_approval_valid(second["plan_id"]) is False
+    with pytest.raises(ValidationError):
+        svc.execute(second["plan_id"], "direct-bypass")
+    assert svc.get_ledger() == ledger and cash(svc) == start
+
+
+def test_superseding_by_a_state_changing_event_leaves_nothing_executable(svc, wf):
+    view = approved_awaiting(wf)
+    start = cash(svc)
+    go(wf, "customer_payment_received", {"amount_cents": 2_000, "reference": "b"})
+    assert wf.get_workflow(view["workflow_id"])["state"] == "superseded"
+    assert_nothing_executable(svc, view["plan_id"], start + 2_000)
+
+
+def test_failed_execution_attempts_revoke_the_approval(svc, wf, monkeypatch):
+    view = approved_awaiting(wf)
+    start = cash(svc)
+    monkeypatch.setattr(svc, "execute", lambda *a: (_ for _ in ()).throw(ValidationError("sandbox ledger unavailable")))
+    with pytest.raises(ValidationError):
+        wf.execute(view["workflow_id"])
+    monkeypatch.undo()
+    assert wf.get_workflow(view["workflow_id"])["state"] == "failed"
+    assert_nothing_executable(svc, view["plan_id"], start)
+
+
+def test_agent_failure_after_a_retry_of_an_approved_workflow_revokes_the_old_plan(svc):
+    agent = RecordingAgent()
+    engine = WorkflowEngine(svc, agent)
+    view = approved_awaiting(engine)
+    start = cash(svc)
+    agent.fail_times = 1
+    svc.receive_customer_payment(1, "outside")  # stale: retry must re-investigate, and the agent fails
+    start += 1
+    retried = engine.retry(view["workflow_id"])
+    assert retried["state"] == "failed" and retried["error"]["code"] == "agent_error"
+    assert_nothing_executable(svc, view["plan_id"], start)
+
+
+def test_re_investigation_ending_in_needs_review_leaves_the_old_plan_unexecutable(svc, wf):
+    view = approved_awaiting(wf)
+    svc.receive_customer_payment(1, "outside")  # the plan goes stale, so a retry re-investigates
+    start = cash(svc)
+    wf.set_agent(EmptyAgent())
+    retried = wf.retry(view["workflow_id"])
+    assert retried["state"] == "needs_review" and retried["approval"] is None
+    assert_nothing_executable(svc, view["plan_id"], start)
+
+
+def test_closing_cleanup_never_raises_when_the_service_forgot_the_plan(svc, wf, monkeypatch):
+    view = approved_awaiting(wf)
+
+    def unknown(plan_id, reason):
+        raise ValidationError("unknown plan_id; create a new plan")
+
+    monkeypatch.setattr(svc, "revoke_approval", unknown)
+    rejected = wf.reject(view["workflow_id"], "alice")
+    assert rejected["state"] == "rejected" and "no approval to revoke" in rejected["history"][-1]["reason"]
+    monkeypatch.setattr(svc, "revoke_approval", lambda *a: (_ for _ in ()).throw(RuntimeError("boom sk-test-SECRET123")))
+    other = go(wf, "customer_payment_received", {"amount_cents": 5, "reference": "z"})["workflow"]
+    wf.approve(other["workflow_id"], "alice")
+    wf.reject(other["workflow_id"], "alice")
+    last = wf.get_workflow(other["workflow_id"])["history"][-1]["reason"]
+    assert "revocation failed" in last and "SECRET123" not in last

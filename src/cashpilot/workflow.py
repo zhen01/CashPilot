@@ -471,11 +471,11 @@ class WorkflowEngine:
             approved = old["approval"] is not None
             still_valid = None
             if plan_id and approved:
-                still_valid = bool(self._svc.is_approval_valid(plan_id))
-                revoke = getattr(self._svc, "revoke_approval", None)
-                if still_valid and callable(revoke):
-                    revoke(plan_id, "workflow superseded")
+                self._revoke(old, "workflow superseded")
+                try:
                     still_valid = bool(self._svc.is_approval_valid(plan_id))
+                except Exception:
+                    still_valid = None
             self._audit("workflow_superseded", run_id=old["run_id"], plan_id=plan_id,
                         parent_event_id=(old["history"][-1]["audit_event_id"] if old["history"] else None),
                         inputs={"workflow_id": old["workflow_id"], "superseded_by": new_workflow_id, "event_id": event_id,
@@ -550,6 +550,9 @@ class WorkflowEngine:
         frm = wf["state"]
         if to not in _TRANSITIONS[frm]:
             raise RuntimeError(f"illegal workflow transition {frm} -> {to}")
+        if to in ("failed", "rejected", "superseded") or (to == "needs_review" and wf["approval"]):
+            note = self._revoke(wf, f"workflow {to}")
+            reason = f"{reason} ({note})" if note else reason
         reason = _text(reason)
         history = wf["history"]
         parent = history[-1]["audit_event_id"] if history else wf["_x"].get("received_audit_id")
@@ -573,6 +576,7 @@ class WorkflowEngine:
                                  extra={"error": wf["error"]})
                 return False
             except Exception:  # audit unavailable: still persist the failure, never leave it silent
+                self._revoke(wf, "workflow failed")
                 ts = self._now()
                 wf["history"].append({"from": wf["state"], "to": "failed", "ts": ts, "reason": f"{code}: {message}",
                                       "audit_event_id": None})
@@ -648,6 +652,7 @@ class WorkflowEngine:
                                          parent_event_id=event["audit_event_id"])
         except Exception as exc:
             return self._fail(wf, "run_error", exc)
+        self._revoke(wf, "workflow re-investigated")  # the old plan (if any) must not stay executable
         wf["run_id"], wf["plan_id"], wf["plan_summary"], wf["approval"] = run_id, None, None, None
         x.update(plan=None, fingerprint=None, execution=None, approval_event_id=None, requirements=[])
         self._transition(wf, "investigating", reason)
@@ -800,14 +805,29 @@ class WorkflowEngine:
                 raise ValidationError(f"only a workflow in awaiting_authorization can be rejected (state: {wf['state']})")
             if not isinstance(approver, str) or not approver.strip():
                 raise ValidationError("approver must be a non-empty string")
-            self._revoke(wf, "rejected by approver")
             self._transition(wf, "rejected", f"rejected by {_text(approver, 200)}" + (f": {_text(reason)}" if reason else ""))
             return self._view(wf)
 
-    def _revoke(self, wf: JsonDict, why: str) -> None:
+    def _revoke(self, wf: JsonDict, why: str) -> str | None:
+        """Withdraw any live service approval for this workflow's plan. Never raises (cleanup path).
+
+        Returns a short note for the history reason, or None when there was nothing to revoke. A plan the service
+        does not know (e.g. after a service restart) simply has no approval left to revoke.
+        """
+        plan_id = wf["plan_id"]
         revoke = getattr(self._svc, "revoke_approval", None)
-        if wf["plan_id"] and wf["approval"] and callable(revoke):
-            revoke(wf["plan_id"], why)
+        if not plan_id or not callable(revoke):
+            return None
+        try:
+            others = self._workflows_in(("awaiting_authorization", "executing", "reconciling"))
+            if any(o["plan_id"] == plan_id and o["workflow_id"] != wf["workflow_id"] for o in others):
+                return None  # another live workflow holds the same plan; its approval is not ours to withdraw
+            result = revoke(plan_id, why)
+        except ValidationError:
+            return "no approval to revoke: the service does not know this plan"
+        except Exception as exc:
+            return f"approval revocation failed ({type(exc).__name__})"
+        return "approval revoked" if isinstance(result, dict) and result.get("revoked") else None
 
     def resolve_review(self, workflow_id: str, resolver: str, action: str) -> JsonDict:
         """``proceed_excluding``: plan again without the flagged invoices; ``dismiss``: close the workflow."""
@@ -977,7 +997,6 @@ class WorkflowEngine:
             newer = self._newer_workflow(wf)
             if newer:
                 raise ValidationError(f"workflow {newer} has replaced this one; retry or act on that workflow instead")
-            self._revoke(wf, "workflow retried")
             self._walk(wf, "investigating", f"retry #{x['attempts']}: re-investigating and replanning")
             return self._view(self._load(workflow_id))
 
