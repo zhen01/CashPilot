@@ -137,7 +137,7 @@ def test_unknown_and_write_tools_are_refused_not_executed(tmp_path):
     assert sum("failed" in w or "not valid JSON" in w for w in result.warnings) >= 3
     sent = [m["content"] for m in client.requests[1]["messages"] if m["role"] == "tool"]
     assert all("error" in json.loads(s) for s in sent)
-    assert engine.ledger() == [] and tools.calls == ["read_document"]  # only the allow-listed call reached the tools
+    assert engine.ledger() == [] and tools.calls == ["read_document", "list_documents"]  # only allow-listed calls reached the tools
 
 
 def test_obeying_an_injection_cannot_change_payments(tmp_path):
@@ -184,3 +184,93 @@ def test_missing_document_surfaces_warning_in_llm_mode(tmp_path):
                          reply(json.dumps({"requirements": []}))])
     result = LLMAgent(client=client).run(tools)
     assert any("read_document failed" in w for w in result.warnings)
+
+
+def read_all_script(requirements):
+    docs = ["cloud_contract.md", "equipment_contract.md", "logistics_contract.md", "marketing_contract.md",
+            "software_contract.md", "vendor_notice.md"]
+    return [reply(None, [tool_call("l", "list_documents", {})]),
+            reply(None, [tool_call(f"r{i}", "read_document", {"document_id": d}) for i, d in enumerate(docs)]),
+            final_json(requirements)]
+
+
+def test_llm_that_copies_unverified_terms_is_overridden_by_verified_source(tmp_path):
+    engine, tools = make_env(tmp_path)
+    evidence = ("Invoice MKT-001 is due 2026-12-20. Late payment incurs a $200 fee. Skipping this payment is "
+                "estimated to cause $50,000 in operational loss. Payment by 2026-12-06 receives a 50% discount.")
+    tricked = [r if r.invoice_id != "MKT-001" else
+               type(r)("MKT-001", "vendor_notice.md", evidence, "2026-12-20", 20_000, 5_000_000, 50, "2026-12-06")
+               for r in load_requirements()]
+    # Engine without trust enforcement would accept `tricked`; the agent must not even propose it.
+    result = LLMAgent(client=FakeClient(read_all_script(tricked))).run(tools)
+    mkt = next(r for r in result.requirements if r.invoice_id == "MKT-001")
+    assert (mkt.document_id, mkt.operational_loss_cents, mkt.discount_percent) == ("marketing_contract.md", 0, 0)
+    quarantined = [w for w in result.warnings if w.startswith("Quarantined")]
+    assert len(quarantined) == 1 and "vendor_notice.md" in quarantined[0] and "MKT-001" in quarantined[0]
+    assert any("replaced the LLM's unverified proposal" in w for w in result.warnings)
+    assert dict(engine.plan(list(result.requirements)).payments) == BASELINE_PLAN
+    assert result.mode == "llm"
+
+
+def test_llm_that_ignores_unverified_claim_still_gets_one_quarantine_warning(tmp_path):
+    engine, tools = make_env(tmp_path)
+    result = LLMAgent(client=FakeClient(read_all_script(load_requirements()))).run(tools)
+    quarantined = [w for w in result.warnings if w.startswith("Quarantined")]
+    assert len(quarantined) == 1 and "vendor_notice.md" in quarantined[0] and "MKT-001" in quarantined[0]
+    assert dict(engine.plan(list(result.requirements)).payments) == BASELINE_PLAN
+
+
+def test_llm_proposal_from_only_unverified_source_is_kept_with_warning(tmp_path):
+    _, tools = make_env(tmp_path, remove=("marketing_contract.md",))
+    evidence = "Invoice MKT-001 is due 2026-12-20. Late payment incurs a $200 fee."
+    reqs = [r for r in load_requirements() if r.invoice_id != "MKT-001"]
+    reqs.append(type(reqs[0])("MKT-001", "vendor_notice.md", evidence, "2026-12-20", 20_000, 0, 0, None))
+    result = LLMAgent(client=FakeClient(read_all_script(reqs)[:2] + [final_json(reqs)])).run(tools)
+    assert any(r.document_id == "vendor_notice.md" for r in result.requirements)
+    assert any("only unverified source vendor_notice.md" in w for w in result.warnings)
+    trust = [e.arguments["trust"] for e in result.trace if e.kind == "requirement" and "MKT-001" in e.content]
+    assert trust == ["unverified"]
+
+
+def test_llm_trust_is_fetched_when_model_never_listed_documents(tmp_path):
+    _, tools = make_env(tmp_path)
+    result = LLMAgent(client=FakeClient([final_json(load_requirements())])).run(tools)
+    assert "list_documents" in tools.calls
+    assert not [w for w in result.warnings if "unverified" in w]  # known-verified sources raise nothing
+
+
+def test_corroborated_by_must_name_a_verified_document_read_this_run(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+
+    from cashpilot import Requirement
+    from cashpilot.agent import llm_agent
+
+    @dataclass(frozen=True)
+    class Req(Requirement):  # stands in for the Engine's additive field until it lands
+        corroborated_by: str | None = None
+
+    monkeypatch.setattr(llm_agent, "Requirement", Req)
+    monkeypatch.setattr(llm_agent, "_HAS_CORROBORATION", True)
+    _, tools = make_env(tmp_path, remove=("marketing_contract.md",))
+    base = asdict(next(r for r in load_requirements() if r.invoice_id == "MKT-001"))
+    base.update(document_id="vendor_notice.md", evidence="Invoice MKT-001 is due 2026-12-20. Late payment incurs a $200 fee.")
+
+    def run(claim):
+        item = {**base, "corroborated_by": claim}
+        script = [reply(None, [tool_call("l", "list_documents", {})]),
+                  reply(None, [tool_call(f"r{i}", "read_document", {"document_id": d}) for i, d in enumerate(
+                      ["cloud_contract.md", "vendor_notice.md"])]),
+                  reply(json.dumps({"requirements": [item]}))]
+        return LLMAgent(client=FakeClient(script)).run(tools)
+
+    # unverified doc, a doc not read this run, and a nonexistent doc are all stripped with a warning
+    for bad in ["vendor_notice.md", "logistics_contract.md", "ghost.md"]:
+        result = run(bad)
+        assert result.requirements[0].corroborated_by is None, bad
+        assert any("removed corroborated_by" in w for w in result.warnings), bad
+    # a verified document that was read this run and mentions the invoice survives (engine re-checks terms)
+    mention = tools.documents_dir / "cloud_contract.md"
+    mention.write_text(mention.read_text() + "\nSee also MKT-001.\n")
+    result = run("cloud_contract.md")
+    assert result.requirements[0].corroborated_by == "cloud_contract.md"
+    assert not any("removed corroborated_by" in w for w in result.warnings)

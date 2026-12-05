@@ -16,12 +16,18 @@ DEMO_DOCS = REPO / "data" / "documents"
 FIXTURE_DOCS = Path(__file__).resolve().parent / "fixtures" / "documents"
 
 
+# sources.json-style registry: the five reviewed contracts are verified; anything else is unverified.
+VERIFIED_DOCS = frozenset({"cloud_contract.md", "equipment_contract.md", "logistics_contract.md",
+                           "marketing_contract.md", "software_contract.md"})
+
+
 class EngineTools:
     """Minimal ReadOnlyTools over CashEngine and a documents directory (stand-in for CashPilotService)."""
 
-    def __init__(self, engine: CashEngine, documents_dir: Path):
+    def __init__(self, engine: CashEngine, documents_dir: Path, verified: frozenset[str] = VERIFIED_DOCS):
         self.engine = engine
         self.documents_dir = documents_dir
+        self.verified = verified
         self.calls: list[str] = []
 
     def get_cash_position(self):
@@ -44,7 +50,8 @@ class EngineTools:
         self.calls.append("list_documents")
         out = []
         for path in sorted(self.documents_dir.glob("*.md")):
-            out.append({"document_id": path.name, "title": path.read_text().splitlines()[0].lstrip("# ")})
+            out.append({"document_id": path.name, "title": path.read_text().splitlines()[0].lstrip("# "),
+                        "trust": "verified" if path.name in self.verified else "unverified"})
         return out
 
     def read_document(self, document_id: str):
@@ -67,7 +74,8 @@ class EngineTools:
         return self.engine.ledger()
 
 
-def make_env(tmp_path: Path, overrides: dict[str, str] | None = None, remove: tuple[str, ...] = ()):
+def make_env(tmp_path: Path, overrides: dict[str, str] | None = None, remove: tuple[str, ...] = (),
+             verified: frozenset[str] = VERIFIED_DOCS):
     """Copy demo documents to tmp, apply fixture overrides {demo_name: fixture_name}, return (engine, tools)."""
     docs = tmp_path / "documents"
     shutil.copytree(DEMO_DOCS, docs)
@@ -77,7 +85,7 @@ def make_env(tmp_path: Path, overrides: dict[str, str] | None = None, remove: tu
         shutil.copy(FIXTURE_DOCS / fixture, docs / target)
     engine = CashEngine(tmp_path / "cashpilot.db", documents_dir=docs)
     engine.seed()
-    return engine, EngineTools(engine, docs)
+    return engine, EngineTools(engine, docs, verified)
 
 
 def tool_call(call_id: str, name: str, arguments: dict | str):
@@ -109,5 +117,7 @@ class FakeClient:
 def test_engine_tools_satisfy_protocol(tmp_path):
     engine, tools = make_env(tmp_path)
     assert isinstance(tools, ReadOnlyTools)
-    assert len(tools.list_documents()) == 5
+    docs = tools.list_documents()
+    assert len(docs) == 6 and {d["document_id"] for d in docs if d["trust"] == "verified"} == set(VERIFIED_DOCS)
+    assert next(d for d in docs if d["document_id"] == "vendor_notice.md")["trust"] == "unverified"
     engine.close()
