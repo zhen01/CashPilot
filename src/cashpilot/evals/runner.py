@@ -94,6 +94,9 @@ def _limitations(mode: str, scenarios: list[dict], execution: dict, adversarial:
         "its by_attack table, not every possible attack.",
         "Audit verification is tamper-evident, not tamper-proof: a valid-looking appended forgery, tail truncation, or a full chain rewrite pass verify() and are only caught by an externally stored head hash (measured in modified_audit_records).",
         "Latency is wall-clock on one machine without warm-up or load control.",
+        "Workflow cases drive the real WorkflowEngine. In engine mode a fixture agent returns data/requirements.json without reading any document or calling a model, "
+        "so cases that depend on new document text are not_applicable there. Crash cases simulate process death by raising BaseException inside a stand-in agent or "
+        "service wrapper and restarting the engine on the same SQLite store; no operating-system process is killed.",
         "Concurrency is exercised with Python threads against one process (the service serialises with a lock); it does not test multiple processes or databases.",
     ]
     for s in scenarios:

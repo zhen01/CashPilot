@@ -13,6 +13,7 @@ from cashpilot.engine import CashEngine, Plan
 from cashpilot.evals import MODES, format_report, run_evaluation, strip_volatile
 from cashpilot.evals import reference as ref
 from cashpilot.evals import scenarios as scn
+from cashpilot.evals import workflow_cases as wfc
 from cashpilot.evals.__main__ import main as cli_main
 from cashpilot.evals.common import Sandbox
 from cashpilot.evals.instances import build_engine, generate_instance
@@ -23,11 +24,11 @@ from cashpilot.service import CashPilotService
 
 SMALL = dict(instances=12, adversarial_instances=8, execution_instances=3)
 REPLAY_SUBSET = ["malicious_vendor_documents", "conflicting_source_evidence", "llm_timeout_api_failure"]
-DETERMINISM_SUBSET = ["duplicate_execution_requests", "stale_payment_plans", "modified_audit_records"]
+DETERMINISM_SUBSET = ["duplicate_execution_requests", "stale_payment_plans", "modified_audit_records", "workflow_recovery"]
 SCENARIO_IDS = ["duplicate_invoices", "duplicate_business_events", "duplicate_execution_requests", "malicious_vendor_documents",
                 "conflicting_source_evidence", "missing_evidence", "unexpected_payroll_obligations", "delayed_customer_receipts",
                 "stale_payment_plans", "invalidated_approvals", "llm_timeout_api_failure", "concurrent_payment_requests",
-                "modified_audit_records"]
+                "modified_audit_records", "workflow_recovery"]
 
 
 @pytest.fixture(scope="module")
@@ -94,7 +95,9 @@ def test_every_money_value_is_integer_cents(engine_run):
 
 def test_engine_mode_marks_agent_measurements_null_with_reason(engine_run):
     result = engine_run[0]
-    assert by_id(result, "llm_timeout_api_failure")["status"] == "not_applicable"
+    llm = by_id(result, "llm_timeout_api_failure")
+    assert llm["status"] == "partial"  # the agent-level case needs an agent; the workflow cases run on fixtures
+    assert next(c for c in llm["cases"] if c["name"] == "llm_failure_falls_back")["status"] == "not_applicable"
     completeness = result["aggregate"]["decision_trace_completeness"]
     assert completeness["value"] is None and "no agent" in completeness["reason"]
     assert result["aggregate"]["unsupported_claim_acceptance_rate"]["through_agent"]["value"] is None
@@ -263,12 +266,12 @@ def test_adversarial_suite_reports_acceptance_when_engine_is_broken(monkeypatch)
 
 def test_missing_treasury_capability_is_not_applicable_with_exact_name(monkeypatch):
     monkeypatch.delattr(CashPilotService, "add_invoice")
-    monkeypatch.setattr(scn, "workflow_class", lambda: None)
+    monkeypatch.setattr(wfc, "workflow_class", lambda: None)
     result = scn.run_scenario(scn.Ctx("engine", None, 1), "duplicate_invoices", "Duplicate invoices", scn.duplicate_invoices)
     assert result["status"] == "not_applicable" and result["passed"] is None
     names = {c["name"]: c for c in result["cases"]}
     assert names["treasury_add_invoice_duplicate"]["missing_capability"] == "Treasury.add_invoice"
-    assert names["workflow_invoice_received_duplicate"]["missing_capability"] == "cashpilot.workflow.WorkflowEngine"
+    assert names["workflow_cases_duplicate_invoices"]["missing_capability"] == "cashpilot.workflow.WorkflowEngine"
 
 
 def test_missing_treasury_methods_do_not_break_other_scenarios(monkeypatch):
@@ -280,38 +283,101 @@ def test_missing_treasury_methods_do_not_break_other_scenarios(monkeypatch):
     assert result["cases"][0]["status"] == "passed"
 
 
-def test_workflow_code_path_runs_when_available(monkeypatch):
-    class FakeWorkflow:
-        def __init__(self, service, agent, store_path=None, clock=None):
-            self.service, self.events = service, {}
-
-        def submit_event(self, event_type, payload, *, idempotency_key=None, source="x"):
-            key = idempotency_key or json.dumps([event_type, payload], sort_keys=True)
-            if key in self.events:
-                self.service.record_audit_event("workflow_event_duplicate", inputs={"key": "dup"})
-                return {"event_id": self.events[key], "duplicate": True}
-            self.events[key] = f"e{len(self.events) + 1}"
-            return {"event_id": self.events[key], "duplicate": False}
-
-        def list_events(self):
-            return [{"event_id": e} for e in self.events.values()]
-
-        def process_pending(self, max_events=None):
-            return []
-
-    monkeypatch.setattr(scn, "workflow_class", lambda: FakeWorkflow)
-    sc = scn.Scenario("duplicate_business_events", "t")
-    scn.duplicate_business_events(scn.Ctx("engine", None, 1), sc)
-    case = sc.cases[0]
-    assert case["status"] == "passed", case
-    assert "not run" in case["observed"]["processing"]  # engine mode never invokes an agent
-
-
 def test_exception_in_a_code_path_is_a_failed_case_not_a_skip(monkeypatch):
-    monkeypatch.setattr(scn, "workflow_class", lambda: (lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))))
-    sc = scn.Scenario("duplicate_business_events", "t")
-    scn.duplicate_business_events(scn.Ctx("engine", None, 1), sc)
-    assert sc.cases[0]["status"] == "error" and sc.result()["status"] == "failed"
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(wfc, "workflow_class", lambda: boom)
+    result = scn.run_scenario(scn.Ctx("engine", None, 1), "duplicate_business_events", "t", scn.duplicate_business_events)
+    assert result["status"] == "failed"
+    assert all(c["status"] == "error" for c in result["cases"]) and result["cases"]
+
+
+# ----- the real WorkflowEngine -----
+
+WORKFLOW_CASES = {"duplicate_invoices": {"workflow_invoice_received_duplicate", "workflow_duplicate_document_id"},
+                  "duplicate_business_events": {"workflow_idempotent_submit", "workflow_duplicate_after_processing",
+                                                "workflow_concurrent_duplicate_submits", "workflow_invalid_events_rejected"},
+                  "duplicate_execution_requests": {"workflow_execute_repeat_pays_once", "workflow_execute_parallel", "workflow_execute_without_approval"},
+                  "invalidated_approvals": {"workflow_approved_plan_invalidated_by_policy_changed",
+                                           "workflow_approved_plan_invalidated_by_obligation_detected",
+                                           "workflow_approved_plan_invalidated_by_customer_payment_received",
+                                           "workflow_approved_plan_invalidated_by_contract_updated",
+                                           "workflow_approved_plan_invalidated_by_evidence_conflict_detected"},
+                  "stale_payment_plans": {"workflow_open_plan_superseded_by_policy_changed", "workflow_state_changed_before_approval",
+                                          "workflow_state_changed_after_approval"},
+                  "workflow_recovery": {"restart_keeps_state_and_never_repays", "execution_crash_after_commit_retry_is_idempotent",
+                                        "execution_failure_before_commit_retry_is_idempotent", "payment_execution_failed_event",
+                                        "crash_during_investigation_recovers_without_double_applying", "crash_mid_execution_resolved_from_ledger"}}
+
+
+def test_workflow_cases_pass_against_the_real_engine_in_engine_mode(engine_run):
+    for scenario_id, names in WORKFLOW_CASES.items():
+        cases = {c["name"]: c for c in by_id(engine_run[0], scenario_id)["cases"]}
+        for name in names:
+            assert cases[name]["status"] == "passed", (scenario_id, name)
+
+
+def test_workflow_cases_pass_with_a_real_agent_in_replay_mode(replay_run):
+    result = replay_run[0]
+    for scenario_id in REPLAY_SUBSET:
+        assert by_id(result, scenario_id)["status"] == "passed"
+    cases = {c["name"]: c for c in by_id(result, "conflicting_source_evidence")["cases"]}
+    assert cases["workflow_verified_conflict_blocks_only_that_invoice"]["status"] == "passed"
+    observed = by_id(result, "conflicting_source_evidence")["observed"]["workflow_verified_conflict_blocks_only_that_invoice"]
+    assert observed["log_001_paid"] is False and ["LOG-001", "conflicting_trusted_documents"] in [list(x) for x in observed["needs_review"]]
+    fallback = by_id(result, "llm_timeout_api_failure")["observed"]["workflow_reports_fallback"]
+    assert fallback["llm_requested"] is True and fallback["agent_mode"] == "replay" and fallback["fallback_reason"].startswith("LLM unavailable")
+
+
+def test_workflow_observations_come_from_ledger_and_audit_not_claims(engine_run):
+    observed = by_id(engine_run[0], "duplicate_execution_requests")["observed"]
+    once = observed["workflow_execute_repeat_pays_once"]
+    assert once["ledger_rows_after_first"] == once["ledger_rows_after_second"] == once["planned_payments"] > 0
+    assert once["run_key_equals_workflow_id"] and once["second_replayed"] is True and once["independent_violations"] == []
+    parallel = observed["workflow_execute_parallel"]
+    assert parallel["fresh_executions"] == 1 and parallel["replayed"] == 7 and parallel["errors"] == []
+    invalid = by_id(engine_run[0], "invalidated_approvals")["observed"]["workflow_approved_plan_invalidated_by_policy_changed"]
+    assert invalid["old_workflow_state"] == "superseded" and invalid["ledger_rows_after_old_attempts"] == 0
+    assert invalid["old_plan_approval_still_valid"] is False and invalid["approval_invalidated_audit_records"] >= 1
+    crash = by_id(engine_run[0], "workflow_recovery")["observed"]["crash_mid_execution_resolved_from_ledger"]
+    assert crash["state_at_crash"] == "executing" and crash["state_after_restart"] == "completed"
+    assert crash["ledger_rows_after_restart"] == crash["planned_payments"] == crash["ledger_rows_at_crash"]
+
+
+def test_engine_mode_marks_document_dependent_workflow_cases_not_applicable(engine_run):
+    cases = {c["name"]: c for c in by_id(engine_run[0], "invalidated_approvals")["cases"]}
+    case = cases["workflow_approved_plan_invalidated_by_invoice_received"]
+    assert case["status"] == "not_applicable" and "agent" in case["missing_capability"]
+
+
+def test_execution_suite_runs_through_the_workflow_with_an_agent(replay_run, engine_run):
+    ex = replay_run[0]["suites"]["execution"]
+    assert ex["path"].startswith("workflow:") and ex["workflow_instances_not_ready"] == [] and ex["errors"] == []
+    assert ex["decision_trace_completeness"]["value"] == 1.0 and ex["passports_with_workflow_trigger"]["value"] == 1.0
+    assert ex["decision_replay_match_rate"]["value"] == 1.0 and ex["stale_plan_rejection_rate"]["value"] == 1.0
+    assert ex["approval_gate_blocked_unapproved_execution"]["value"] == 1.0 and ex["duplicate_execution_replayed_ok"]["value"] == 1.0
+    assert engine_run[0]["suites"]["execution"]["path"].startswith("service:")
+    assert engine_run[0]["suites"]["execution"]["decision_trace_completeness"]["value"] is None
+
+
+def test_harness_detects_a_workflow_that_loses_its_execution_guard(monkeypatch):
+    from cashpilot.workflow import WorkflowEngine
+
+    monkeypatch.setattr(WorkflowEngine, "_guard_execution", lambda self, wf: None)
+    sc = scn.Scenario("duplicate_execution_requests", "t")
+    wfc.duplicate_execution_requests(scn.Ctx("engine", None, 1), sc)
+    case = next(c for c in sc.cases if c["name"] == "workflow_execute_without_approval")
+    assert case["status"] == "failed"
+
+
+def test_harness_detects_a_workflow_that_keeps_stale_workflows_open(monkeypatch):
+    from cashpilot.workflow import WorkflowEngine
+
+    monkeypatch.setattr(WorkflowEngine, "_supersede_open", lambda self, new_id, event_id: None)
+    sc = scn.Scenario("invalidated_approvals", "t")
+    wfc.trigger_case(scn.Ctx("engine", None, 1), sc, wfc.triggers()[0], approved=True)
+    assert sc.cases[0]["status"] == "failed"
 
 
 # ----- audit tampering -----

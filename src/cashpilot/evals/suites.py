@@ -20,7 +20,7 @@ from ..engine import Plan, Requirement, ValidationError
 from ..service import CashPilotService
 from . import reference as ref
 from .reference import Terms
-from .common import USAGE, latency, rate, read_ledger, read_state, rnd, summary
+from .common import USAGE, latency, rate, read_ledger, read_state, rnd, summary, workflow_class as workflow_engine_class
 from .instances import (AS_OF, Instance, build_engine, document_line, generate_instance, requirement_from,
                         write_data_dir)
 from .strategies import BASELINES, STRATEGIES, run_strategy
@@ -378,14 +378,143 @@ def _through_agent(n: int, seed: int, agent: Any | None) -> dict:
 
 # ----- audited execution -----
 
+class _RunRecorder:
+    """Records every agent result produced inside the workflow (instance-level wrapper; the agent keeps its own type)."""
+
+    def __init__(self, agent: Any):
+        self.agent, self.results, self.original = agent, [], agent.run
+        self._ctx = "context" in inspect.signature(self.original).parameters
+
+    def __enter__(self) -> "_RunRecorder":
+        def run(tools, on_event=None, context=None):
+            result = self.original(tools, context=context) if self._ctx else self.original(tools)
+            self.results.append(result)
+            return result
+        run.__name__ = "run"
+        self.agent.run = run
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        try:
+            del self.agent.run
+        except AttributeError:
+            pass
+
+
+def _event_amount(seed: int, index: int) -> int:
+    return random.Random(f"{seed}:{index}:receipt").randrange(10, 2_000) * 100  # $10 - $2,000 in cents
+
+
+def _workflow_instance(index: int, inst: Instance, seed: int, agent: Any, workflow_class: Any, stats: dict) -> None:
+    """One instance through the real Workflow: event -> agent -> plan -> approval gate -> approve -> execute -> replay."""
+    receipt = _event_amount(seed, index)
+    limits = replace(inst.limits, cash_cents=inst.limits.cash_cents + receipt)
+    truth_reqs = [requirement_from(inst.truth[i], inst.doc_ids[i], inst.lines[i]) for i in inst.invoice_ids]
+    with tempfile.TemporaryDirectory(prefix="cashpilot-eval-") as tmp:
+        root = Path(tmp)
+        db = root / "cash.db"
+        service = CashPilotService(db, data_dir=write_data_dir(inst, root), require_approval=True)
+        wf = workflow_class(service, agent)
+        try:
+            start = time.perf_counter()
+            with _RunRecorder(agent) as recorder:
+                sub = wf.submit_event("customer_payment_received", {"amount_cents": receipt, "reference": f"eval-{seed}-{index}"})
+                processed = wf.process_pending()
+                USAGE.record(agent)
+            event = next(e for e in processed if e["event_id"] == sub["event_id"])
+            view = event["workflow"] or {}
+            wid = view.get("workflow_id", "")
+            if recorder.results:
+                got = list(recorder.results[-1].requirements)
+                stats["agent_fidelity"][1] += len(truth_reqs)
+                stats["agent_fidelity"][0] += sum(1 for r in got if r in truth_reqs)
+            if view.get("state") != "awaiting_authorization":
+                stats["not_ready"].append(f"instance {index}: workflow {view.get('state')} ({'; '.join(view.get('reasons', []))[:100]})")
+                return
+            planned = view["plan_summary"]["payments"]
+            stats["workflow_instances"] += 1
+            if not planned:
+                stats["empty_plans"] += 1
+            else:
+                try:
+                    wf.execute(wid)
+                except ValidationError as exc:
+                    stats["approval_gate_ok"] += str(exc).startswith("approval_required") and not read_ledger(db)
+                wf.approve(wid, "eval-harness")
+                outcome = wf.execute(wid)
+                stats["run_ms"].append((time.perf_counter() - start) * 1000)
+                rows = read_ledger(db)
+                pays = [(r["invoice_id"], r["amount_cents"]) for r in rows]
+                stats["executed_instances"] += 1
+                stats["payments"] += len(rows)
+                best = ref.optimum(limits, inst.truth)[0]
+                if best:
+                    stats["value_ratio"].append(ref.plan_value_cents(limits, inst.truth, pays) / best)
+                stats["ledger_matches_truth"] += (sorted(i for i, _ in pays) == sorted(planned) and not ref.check_plan(limits, inst.truth, pays)
+                                                  and all(r["idempotency_key"] == f"{wid}:{r['invoice_id']}" for r in rows))
+                stats["cash_reconciled"] += read_state(db)["cash_cents"] == limits.cash_cents - sum(a for _, a in pays)
+                plan_id = view["plan_id"]
+                stats["replay_checked"] += 1
+                stats["replay_matched"] += bool(service.replay_decision(plan_id)["matches"])
+                again = wf.execute(wid)
+                stats["replay_ok"] += bool(again["replayed"]) and not outcome["replayed"] and len(read_ledger(db)) == len(rows)
+                try:
+                    service.execute(plan_id, f"other-{index}")
+                except ValidationError:
+                    stats["new_key_rejected"] += len(read_ledger(db)) == len(rows)
+                final = read_ledger(db)
+                stats["duplicate_rows"] += len(final) - len({r["invoice_id"] for r in final})
+                for row in rows:
+                    passport = service.decision_passport(row["id"])
+                    stats["complete_passports"] += bool(passport["complete"])
+                    trigger = (passport["recorded"].get("trigger") or {})
+                    stats["workflow_trigger_recorded"] += trigger.get("event_type") == "workflow_event_received" and bool(passport["recorded"].get("workflow"))
+                    for item in passport["missing"]:
+                        stats["missing_sections"][item] = stats["missing_sections"].get(item, 0) + 1
+                stats["audit_verified"] += bool(service.verify_audit()["ok"])
+        except Exception as exc:  # reported, never swallowed silently
+            stats["errors"].append(f"workflow instance {index}: {type(exc).__name__}: {str(exc)[:120]}")
+        finally:
+            wf.close()
+            service.close()
+    with tempfile.TemporaryDirectory(prefix="cashpilot-eval-") as tmp:
+        root = Path(tmp)
+        db = root / "cash.db"
+        service = CashPilotService(db, data_dir=write_data_dir(inst, root), require_approval=True)
+        wf = workflow_class(service, agent)
+        try:
+            wf.submit_event("customer_payment_received", {"amount_cents": receipt, "reference": f"eval-{seed}-{index}"})
+            first = wf.process_pending()[0]["workflow"]
+            if first and first["state"] == "awaiting_authorization" and first["plan_summary"]["payments"]:
+                wf.approve(first["workflow_id"], "eval-harness")
+                wf.submit_event("customer_payment_received", {"amount_cents": receipt + 100, "reference": f"eval-{seed}-{index}-late"})
+                wf.process_pending()
+                stats["stale_attempts"] += 1
+                try:
+                    wf.execute(first["workflow_id"])
+                except ValidationError:
+                    stats["stale_rejected"] += 1
+                stats["stale_ledger_leaks"] += len(read_ledger(db))
+        except Exception as exc:
+            stats["errors"].append(f"workflow stale {index}: {type(exc).__name__}: {str(exc)[:120]}")
+        finally:
+            wf.close()
+            service.close()
+
+
 def execution_suite(n: int, seed: int, agent: Any | None) -> dict:
     """Plan, approve, execute and re-execute through the real service; judge by the stored ledger and audit."""
     stats = {"run_ms": [], "executed_instances": 0, "empty_plans": 0, "payments": 0, "complete_passports": 0,
              "missing_sections": {}, "approval_gate_ok": 0, "duplicate_rows": 0, "replay_ok": 0, "new_key_rejected": 0,
              "ledger_matches_truth": 0, "cash_reconciled": 0, "audit_verified": 0, "stale_attempts": 0, "stale_rejected": 0,
-             "stale_ledger_leaks": 0, "replay_checked": 0, "replay_matched": 0, "errors": [], "value_ratio": [], "agent_fidelity": [0, 0]}
+             "stale_ledger_leaks": 0, "replay_checked": 0, "replay_matched": 0, "errors": [], "value_ratio": [], "agent_fidelity": [0, 0],
+             "workflow_instances": 0, "workflow_trigger_recorded": 0, "not_ready": []}
+    workflow_class = workflow_engine_class() if agent is not None else None
     for index in range(n):
         inst = generate_instance(seed, 20_000 + index, unverified_fraction=0.1)
+        if workflow_class is not None:
+            _workflow_instance(index, inst, seed, agent, workflow_class, stats)
+            continue
         with tempfile.TemporaryDirectory(prefix="cashpilot-eval-") as tmp:
             root = Path(tmp)
             data = write_data_dir(inst, root)
@@ -473,6 +602,13 @@ def execution_suite(n: int, seed: int, agent: Any | None) -> dict:
                      "denominator": stats["payments"]})
     fidelity = stats["agent_fidelity"]
     return {
+        "path": ("workflow: event -> agent -> plan -> approval gate -> workflow.approve -> workflow.execute (run_key = workflow_id)"
+                 if workflow_class is not None else "service: plan -> approval gate -> service.approve -> service.execute (no workflow, no agent)"
+                 if agent is None else "service: agent run -> plan -> approval gate -> service.approve -> service.execute (Workflow not in this tree)"),
+        "workflow_instances_ready_for_approval": stats["workflow_instances"] if workflow_class is not None else None,
+        "workflow_instances_not_ready": stats["not_ready"],
+        "passports_with_workflow_trigger": (rate(stats["workflow_trigger_recorded"], stats["payments"]) if workflow_class is not None
+                                              else {"value": None, "reason": "no workflow ran in this path"}),
         "instances": n, "seed": seed, "executed_instances": stats["executed_instances"], "empty_plans": stats["empty_plans"],
         "payments_executed": stats["payments"], "errors": stats["errors"],
         "decision_trace_completeness": completeness,
@@ -492,6 +628,7 @@ def execution_suite(n: int, seed: int, agent: Any | None) -> dict:
         "agent_requirement_fidelity": (rate(fidelity[0], fidelity[1]) if has_agent else
                                        {"value": None, "reason": "no agent in this mode"}),
         "run_latency_ms": latency(stats["run_ms"]),
-        "run_latency_scope": ("per executed instance: " + ("agent run + record + plan + approval-gate check + approve + execute"
+        "run_latency_scope": ("per executed instance: " + ("event + agent run + plan + approval-gate check + approve + execute"
+                                                           if workflow_class is not None else "agent run + record + plan + approval-gate check + approve + execute"
                                                            if has_agent else "plan + approval-gate check + approve + execute (no agent)")),
     }

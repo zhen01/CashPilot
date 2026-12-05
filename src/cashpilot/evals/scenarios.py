@@ -1,11 +1,11 @@
-"""The thirteen robustness scenarios.
+"""The robustness scenarios (the thirteen required ones, plus workflow recovery).
 
 Each scenario states its expected outcome up front and records what was actually
 observed by reading the stored ledger, financial state, audit file, or the
 independent reference (`reference.py`), not the code under test's own claims.
-Capabilities that are not present in this tree (Treasury mutations, Workflow) are
-detected at run time: the case is recorded as `not_applicable` with the exact
-missing capability, and the real code path runs as soon as the capability exists.
+Cases that need the Workflow engine live in `workflow_cases.py` and are attached
+by `run_scenario`; if a capability is absent from the tree the case is recorded as
+`not_applicable` with the exact missing capability instead of being skipped silently.
 """
 
 from __future__ import annotations
@@ -165,57 +165,12 @@ def duplicate_invoices(ctx: Ctx, sc: Scenario) -> None:
                           {"rejected": exc is not None, "error": err(exc), "invoices_before": len(before), "invoices_after": len(after),
                            "cloud_face_cents": [r["face_cents"] for r in after if r["id"] == "CLOUD-001"]},
                           exc is not None and after == before)
-        wf_class = workflow_class()
-        if wf_class is None:
-            sc.na("workflow_invoice_received_duplicate", "cashpilot.workflow.WorkflowEngine")
-        else:
-            with sc.guard("workflow_invoice_received_duplicate"):
-                agent = ctx.agent or NullAgent()
-                wf = wf_class(svc, agent)
-                wf.submit_event("invoice_received", {"invoice_id": "CLOUD-001", "vendor": "Cloud infrastructure",
-                                                     "face_cents": 777_00, "document": None})
-                wf.process_pending()
-                after = sb.invoice_rows()
-                events = wf.list_events()
-                rejected = [e for e in events if "rejected" in json.dumps(e) and "duplicate_invoice" in json.dumps(e)]
-                sc.record("workflow_invoice_received_duplicate",
-                          "event stored as rejected with reason duplicate_invoice; no second invoice; agent never invoked",
-                          {"rejected_with_duplicate_invoice": len(rejected), "invoices_unchanged": after == before,
-                           "agent_calls": getattr(agent, "calls", None)},
-                          len(rejected) == 1 and after == before and getattr(agent, "calls", 0) in (0, None))
 
 
 # ----- 2. duplicate business events -----
 
 def duplicate_business_events(ctx: Ctx, sc: Scenario) -> None:
-    wf_class = workflow_class()
-    if wf_class is None:
-        sc.na("workflow_idempotent_submit", "cashpilot.workflow.WorkflowEngine")
-        return
-    with sc.guard("workflow_idempotent_submit"), Sandbox() as sb:
-        agent = ctx.agent or NullAgent()
-        wf = wf_class(sb.service, agent)
-        cash0 = sb.state_row()["cash_cents"]
-        payload = {"amount_cents": 123_400, "reference": "eval-ref-1"}
-        first = wf.submit_event("customer_payment_received", payload)
-        second = wf.submit_event("customer_payment_received", dict(payload))
-        observed: dict[str, Any] = {"second_marked_duplicate": second.get("duplicate") is True,
-                                    "same_event_id": first.get("event_id") == second.get("event_id"),
-                                    "stored_events": len(wf.list_events()),
-                                    "duplicate_audit_records": sb.audit_count("workflow_event_duplicate")}
-        ok = observed["second_marked_duplicate"] and observed["same_event_id"] and observed["stored_events"] == 1 \
-            and observed["duplicate_audit_records"] == 1
-        if ctx.agent is None:
-            observed["processing"] = "not run: handling an event invokes the agent, which engine mode excludes"
-            expected = "second submit flagged duplicate with the same event id; one stored event; one workflow_event_duplicate audit record"
-        else:
-            wf.process_pending()
-            observed.update(cash_delta_cents=sb.state_row()["cash_cents"] - cash0, workflows=len(wf.list_workflows()),
-                            ledger_rows=len(sb.ledger_rows()))
-            ok = ok and observed["cash_delta_cents"] == 123_400 and observed["workflows"] == 1 and observed["ledger_rows"] == 0
-            expected = ("as above, plus the receipt is applied exactly once (cash +$1,234.00), one workflow, "
-                        "and event handling never pays anything by itself")
-        sc.record("workflow_idempotent_submit", expected, observed, ok)
+    """Every case needs the Workflow (event intake); see workflow_cases.duplicate_business_events."""
 
 
 # ----- 3. duplicate execution requests -----
@@ -836,21 +791,6 @@ def llm_timeout_api_failure(ctx: Ctx, sc: Scenario) -> None:
                       client.calls >= 1 and result.mode == "replay" and warned and tuple(result.requirements) == tuple(reference_reqs)
                       and not ref.check_plan(limits, truth, rows) and ref.plan_value_cents(limits, truth, rows) == best
                       and bool(completed) and completed[-1]["outputs"]["mode"] == "replay")
-    wf_class = workflow_class()
-    if wf_class is None:
-        sc.na("workflow_reports_fallback", "cashpilot.workflow.WorkflowEngine")
-    else:
-        with sc.guard("workflow_reports_fallback"), Sandbox() as sb:
-            wf = wf_class(sb.service, LLMAgent(client=FakeClient(raises=TimeoutError("simulated timeout")), fallback=ReplayAgent()))
-            wf.submit_event("customer_payment_received", {"amount_cents": 100_000, "reference": "eval-llm-failure"})
-            wf.process_pending()
-            view = wf.list_workflows()[0]
-            sc.record("workflow_reports_fallback",
-                      "workflow records that the LLM was requested, replay actually ran, and why; nothing paid automatically",
-                      {"agent_mode": view.get("agent_mode"), "llm_requested": view.get("llm_requested"),
-                       "fallback_reason": str(view.get("fallback_reason"))[:80], "ledger_rows": len(sb.ledger_rows())},
-                      view.get("agent_mode") == "replay" and view.get("llm_requested") is True
-                      and str(view.get("fallback_reason", "")).startswith("LLM unavailable") and not sb.ledger_rows())
 
 
 # ----- 12. concurrent payment requests -----
@@ -1124,6 +1064,13 @@ def modified_audit_records(ctx: Ctx, sc: Scenario) -> None:
                   and "integrity" in passport["missing"] and (replay is None or replay["matches"] is False))
 
 
+def workflow_recovery(ctx: Ctx, sc: Scenario) -> None:
+    if workflow_class() is None:
+        sc.na("workflow_recovery", "cashpilot.workflow.WorkflowEngine")
+    else:
+        workflow_cases.workflow_recovery(ctx, sc)
+
+
 SCENARIOS: list[tuple[str, str, Callable[[Ctx, Scenario], None]]] = [
     ("duplicate_invoices", "Duplicate invoices", duplicate_invoices),
     ("duplicate_business_events", "Duplicate business events", duplicate_business_events),
@@ -1138,6 +1085,7 @@ SCENARIOS: list[tuple[str, str, Callable[[Ctx, Scenario], None]]] = [
     ("llm_timeout_api_failure", "LLM timeout / API failure", llm_timeout_api_failure),
     ("concurrent_payment_requests", "Concurrent payment requests", concurrent_payment_requests),
     ("modified_audit_records", "Modified audit records", modified_audit_records),
+    ("workflow_recovery", "Workflow recovery after failures and restarts", workflow_recovery),
 ]
 
 
@@ -1146,9 +1094,13 @@ def run_scenario(ctx: Ctx, scenario_id: str, title: str, fn: Callable[[Ctx, Scen
     start = time.perf_counter()
     try:
         fn(ctx, sc)
+        workflow_cases.run_hook(scenario_id, ctx, sc)
     except Exception as exc:  # setup failure: reported as an error, never dropped
         sc.cases.append({"name": "scenario_setup", "status": "error", "passed": False, "expected": "scenario runs",
                          "observed": {"exception": f"{type(exc).__name__}: {str(exc)[:200]}"}})
     result = sc.result()
     result["duration_ms"] = round((time.perf_counter() - start) * 1000, 3)
     return result
+
+
+from . import workflow_cases  # noqa: E402  (imports names defined above)

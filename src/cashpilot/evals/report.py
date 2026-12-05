@@ -59,8 +59,10 @@ def format_report(result: dict) -> str:
                                      if agent_part["status"] == "measured" else f"n/a ({agent_part['reason']})"))
     ex = suites["execution"]
     out += ["", f"Audited execution ({ex['instances']} instances, {ex['payments_executed']} payments):",
+            f"  path: {ex['path']}",
             f"  decision_trace_completeness: {_pct(ex['decision_trace_completeness'])}; decision replay matches: {_pct(ex['decision_replay_match_rate'])}",
             f"  duplicate_payment_rate: {_pct(ex['duplicate_payment_rate'])}; stale_plan_rejection_rate: {_pct(ex['stale_plan_rejection_rate'])}",
+            f"  passports whose trigger is the workflow event: {_pct(ex['passports_with_workflow_trigger'])}",
             f"  ledger matches independent truth: {_pct(ex['ledger_matches_independent_truth'])}; audit chain verified: {_pct(ex['audit_chain_verified'])}",
             f"  run latency ms p50/p95: {ex['run_latency_ms']['p50']}/{ex['run_latency_ms']['p95']} ({ex['run_latency_scope']}; wall-clock on this machine)",
             f"tokens: {agg['tokens']}; estimated cost: {agg['estimated_cost_usd']}", "", "Limitations:"]
