@@ -10,7 +10,7 @@ from test_app_support import banner_text, everything  # noqa: I001  (puts app/ o
 from test_app_byok import KEY, MODELS, FailingLLM, FakeLLM
 
 import wiring  # noqa: E402
-from treasury_support import PAGES, go, open_workspace, press, submit_preset, workflows
+from treasury_support import PAGES, go, open_workspace, press, quick_evals, submit_preset, workflows
 
 
 class LiveFake(FakeLLM):
@@ -102,6 +102,7 @@ def test_key_never_reaches_any_page_state_log_or_audit(monkeypatch, tmp_path, by
         assert KEY not in rendered, page
     go(at, "Trust Center")
     press(at, "ws_replay")
+    quick_evals(monkeypatch)
     press(at, "ws_eval_engine")
     assert KEY not in everything(at)
     state_dump = repr({k: at.session_state[k] for k in list(at.session_state) if not k.startswith("api_key_")})
@@ -120,3 +121,22 @@ def test_key_is_not_shared_with_a_second_session(monkeypatch, tmp_path, byok):
     assert byok["built"][-1][0] is None
     assert KEY not in everything(b)
     assert a.session_state.service is not b.session_state.service
+
+
+def test_live_evaluation_without_a_real_key_is_skipped_by_the_harness_and_writes_nothing(monkeypatch, tmp_path, byok):
+    from helpers import load_eval_results
+
+    at = enter_key(open_workspace(monkeypatch, tmp_path))
+    calls = []
+
+    def runner(mode, **kwargs):
+        calls.append((mode, kwargs.get("api_key")))
+        return {"mode": "live", "status": "skipped", "reason": "no API key"}
+
+    monkeypatch.setattr(wiring, "eval_runner", lambda: runner)
+    go(at, "Trust Center")
+    press(at, "ws_eval_live")
+    assert calls == [("live", KEY)]
+    assert any("skipped" in w.value and "Nothing was written" in w.value for w in at.warning)
+    assert load_eval_results()["live"]["status"] == "not_run"
+    assert KEY not in everything(at)

@@ -15,8 +15,9 @@ from html import escape
 
 import pandas as pd
 import streamlit as st
+import cashflow_panel
+import eval_panel
 import streamlit_app as legacy  # session bootstrap, BYOK panel, passport renderer, audit panel
-
 import theme
 import wiring
 from cashpilot.contracts import EVENT_TYPES, Auditable, Treasury
@@ -565,6 +566,13 @@ def payments(ctx: dict) -> None:
         st.caption(f"Identity for this session: {ss.identity} (demo identity, not authentication). Execution requires "
                    "explicit approval; there is no automatic execution.")
     review_panel(wf)
+    with st.container(border=True):
+        if state == "awaiting_authorization":
+            cashflow_panel.render(ss.service, wf, details, ss.setdefault("cashflow_cache", {}))
+        else:
+            st.subheader("Seven-day cash-flow outlook")
+            st.caption("The advisory outlook is shown only for a plan that is still awaiting a decision. This workflow is "
+                       f"{state_label(state).lower()}, and the books have moved on since its plan was made.")
     with st.expander("Payment ledger"):
         if ctx["ledger"]:
             st.dataframe(pd.DataFrame(legacy.ledger_rows(ctx["ledger"])), hide_index=True)
@@ -912,68 +920,54 @@ def on_replay(plan_id: str) -> None:
     ss.replay_plan = plan_id if ok else None
 
 
-def on_run_eval(mode: str) -> None:
+def run_eval(mode: str) -> None:
+    """Invoke the real harness (it alone writes eval_results/<mode>.json). Blocks this session: engine ~30 s, replay ~100 s."""
     runner = wiring.eval_runner()
     if runner is None:
-        legacy.notify("warning", "The evaluation harness is not available in this build.")
+        st.warning("The evaluation harness is not available in this build.")
         return
-    try:
-        if mode == "live":
-            result = runner(mode, api_key=legacy.current_key(), model=ss.get("ai_model"), out_dir=str(eval_dir()))
-        else:
-            result = runner(mode, out_dir=str(eval_dir()))
-    except Exception as exc:  # noqa: BLE001
-        legacy.notify("error", f"The {mode} evaluation failed to run: {type(exc).__name__}: {exc}")
-        return
-    status = (result or {}).get("status")
-    if status == "skipped":
-        legacy.notify("warning", f"The {mode} evaluation was skipped: {(result or {}).get('reason', 'no reason given')}.")
+    duration = {"engine": "about 30 seconds", "replay": "about 1.5 to 2 minutes", "live": "several minutes and uses your key"}[mode]
+    with st.spinner(f"Running the {mode} evaluation. It executes the real engine, workflow and validators and takes {duration} "
+                    "(measured on this machine); this session waits until it finishes."):
+        try:
+            if mode == "live":
+                result = runner(mode, api_key=legacy.current_key(), model=ss.get("ai_model"), out_dir=str(eval_dir()))
+            else:
+                result = runner(mode, out_dir=str(eval_dir()))
+        except Exception as exc:  # noqa: BLE001 - UI boundary; never echo a key
+            st.error(legacy.safe(f"The {mode} evaluation failed to run: {type(exc).__name__}: {exc}"))
+            return
+    if (result or {}).get("status") == "skipped":
+        st.warning(legacy.safe(f"The {mode} evaluation was skipped: {(result or {}).get('reason', 'no reason given')}. Nothing was written."))
     else:
-        legacy.notify("success", f"The {mode} evaluation ran (status: {status}). Results below are read from its output file.")
+        st.success(f"The {mode} evaluation finished (status: {(result or {}).get('status')}). The results below were read back from its file.")
 
 
 def evaluation_panel() -> None:
     st.subheader("Evaluation results")
-    st.caption("Read from eval_results/*.json written by the evaluation harness. Nothing here is typed in or estimated by the UI.")
-    results = load_eval_results()
+    st.caption("Read from eval_results/*.json, which only the evaluation harness writes. Nothing here is typed in, rounded up or "
+               "estimated by the UI; values the harness could not measure say so.")
     runner = wiring.eval_runner()
     tabs = st.tabs([m.capitalize() for m in EVAL_MODES])
     for tab, mode in zip(tabs, EVAL_MODES):
         with tab:
-            data = results[mode]
-            status = data.get("status")
-            if status in ("not_run", "unreadable", None) and "scenarios" not in data:
-                st.markdown(f"**{mode.capitalize()} evaluation: not run yet.**" if status != "unreadable"
-                            else f"**{mode.capitalize()} evaluation: result file is unreadable.**")
-            else:
-                st.markdown(f"**Mode** {data.get('mode', mode)} · **status** {status} · **generated** {data.get('generated_at')} · "
-                            f"**commit** `{str(data.get('git_commit'))[:10]}` · **seed** {data.get('seed')}")
-                if data.get("methodology"):
-                    st.markdown("**Methodology**")
-                    st.write(str(data["methodology"]))
-                scen = data.get("scenarios") or []
-                if scen:
-                    st.dataframe(pd.DataFrame([{"Scenario": s.get("title") or s.get("id"),
-                                                "Result": "passed" if s.get("passed") is True else "NOT APPLICABLE" if s.get("passed") is None else "FAILED",
-                                                "Expected": str(s.get("expected")), "Observed": str(s.get("observed"))} for s in scen]),
-                                 hide_index=True)
-                for section in ("aggregate", "strategies", "suites"):
-                    if data.get(section):
-                        with st.expander(section.capitalize()):
-                            st.json(data[section], expanded=False)
-                if data.get("limitations"):
-                    with st.expander("Limitations"):
-                        for item in data["limitations"]:
-                            st.markdown(f"- {item}")
-            if mode == "live":
-                disabled = runner is None or not legacy.live_ready()
-                help_text = "Needs an OpenAI key and acknowledgement in the sidebar." if not legacy.live_ready() else None
-            else:
-                disabled, help_text = runner is None, None
-            st.button(f"Run {mode} evaluation", key=f"ws_eval_{mode}", on_click=on_run_eval, args=(mode,),
-                      disabled=disabled, help=help_text)
+            live_blocked = mode == "live" and not legacy.live_ready()
+            disabled = runner is None or live_blocked
+            help_text = "Needs an OpenAI key and the acknowledgement in the sidebar." if live_blocked else None
+            if st.button(f"Run {mode} evaluation", key=f"ws_eval_{mode}", disabled=disabled, help=help_text):
+                run_eval(mode)
             if runner is None:
                 st.caption("The evaluation harness (cashpilot.evals) is not available in this build.")
+            elif live_blocked:
+                st.caption("Live evaluation is disabled: it needs your own OpenAI key and the acknowledgement in the sidebar.")
+            data = load_eval_results()[mode]
+            status = data.get("status")
+            if status == "not_run":
+                st.markdown(f"**{mode.capitalize()} evaluation: not run yet.** No result file exists, so nothing is shown.")
+            elif status == "unreadable":
+                st.markdown(f"**{mode.capitalize()} evaluation: the result file is unreadable.**")
+            else:
+                eval_panel.render_result(mode, data)
 
 
 def trust(ctx: dict) -> None:
@@ -1026,7 +1020,15 @@ def policy_and_claims(ctx: dict) -> None:
         theme_note = "Quarantined claims never change a payment."
         st.caption(theme_note)
     else:
-        st.caption("No quarantined or rejected claims have been recorded.")
+        st.caption("No claim was quarantined or rejected at the engine boundary.")
+    prefixes = ("Quarantined", "Ignored instruction-like", "Conflict:", "Outdated:", "Missing evidence:", "Unsupported:")
+    flagged = [(e.get("seq"), str(w)) for e in ctx["audit"] if e.get("event_type") == "agent_completed"
+               for w in ((e.get("outputs") or {}).get("warnings") or []) if str(w).startswith(prefixes)]
+    if flagged:
+        st.markdown("**Flagged by the agent while reading documents (recorded in the audit trail)**")
+        st.dataframe(pd.DataFrame([{"Audit seq": seq, "Kind": next(p.rstrip(":") for p in prefixes if text.startswith(p)),
+                                    "Message": text} for seq, text in flagged[-30:]]), hide_index=True)
+        st.caption("Unverified claims never change a payment: the engine ignores their terms unless a verified document corroborates them.")
     if ctx["findings"]:
         with st.expander("Document findings that hold or flag invoices"):
             st.dataframe(pd.DataFrame(clean(ctx["findings"])), hide_index=True)

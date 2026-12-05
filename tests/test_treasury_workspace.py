@@ -228,16 +228,110 @@ def test_trust_center_passport_verify_export_and_replay(ws):
     assert "Audit chain at replay time: verified" in texts(ws)
 
 
-def test_evaluation_results_are_not_run_until_the_harness_writes_them(ws):
-    go(ws, "Trust Center")
-    assert "not run yet" in texts(ws)
-    assert ws.button(key="ws_eval_live").disabled  # no key, no acknowledgement
-    press(ws, "ws_eval_engine")
-    assert not ws.exception
+def test_evaluation_tabs_say_not_run_until_the_harness_writes_a_file(ws, monkeypatch):
+    from treasury_support import quick_evals
     from helpers import load_eval_results
 
-    assert load_eval_results()["engine"].get("status") not in (None, "not_run")
-    assert "evaluation ran" in texts(ws) or "evaluation was skipped" in texts(ws)
+    calls = quick_evals(monkeypatch)
+    go(ws, "Trust Center")
+    assert "not run yet" in everything(ws)
+    assert all(r["status"] == "not_run" for r in load_eval_results().values())
+    assert ws.button(key="ws_eval_live").disabled  # no key, no acknowledgement
+    press(ws, "ws_eval_engine")
+    assert [c[0] for c in calls] == ["engine"]
+    written = load_eval_results()["engine"]
+    assert written["status"] == "completed" and written["mode"] == "engine"  # written by the real harness
+    assert "evaluation finished" in texts(ws)
+    shown = everything(ws)
+    assert written["generated_at"] in shown and str(written["git_commit"])[:10] in shown
+    assert "Duplicate invoices" in shown
+
+
+def _copy_repo_results(tmp_path):
+    import shutil
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "eval_results"
+    dest = tmp_path / "eval_results"
+    dest.mkdir(parents=True, exist_ok=True)
+    for f in src.glob("*.json"):
+        shutil.copy(f, dest / f.name)
+    return dest
+
+
+def test_trust_center_renders_the_real_result_files(monkeypatch, tmp_path):
+    import json
+
+    dest = _copy_repo_results(tmp_path)
+    assert {p.name for p in dest.glob("*.json")} >= {"engine.json", "replay.json"}
+    at = open_workspace(monkeypatch, tmp_path)
+    go(at, "Trust Center")
+    shown = everything(at)
+    frames = [d.value for d in at.dataframe]
+    scenario_tables = [f for f in frames if {"Scenario", "Cases", "Why not fully passed"} <= set(f.columns)]
+    assert len(scenario_tables) == 2  # engine, replay (live never ran)
+    for mode, table in zip(("engine", "replay"), scenario_tables):
+        data = json.loads((dest / f"{mode}.json").read_text())
+        assert data["generated_at"] in shown and data["git_commit"][:10] in shown
+        assert data["methodology"][:80] in shown
+        assert data["limitations"][0][:60] in shown
+        titles = [s["title"] for s in data["scenarios"]]
+        assert list(table["Scenario"]) == titles
+        by_title = dict(zip(table["Scenario"], table["Result"]))
+        for s in data["scenarios"]:
+            expected = {"passed": "Passed", "partial": "Partial", "not_applicable": "Not applicable", "failed": "FAILED"}[s["status"]]
+            assert by_title[s["title"]] == expected, s["id"]
+        if mode == "engine":
+            partial = [s for s in data["scenarios"] if s["status"] == "partial"]
+            assert partial
+            text = "\n".join(table["Why not fully passed"])
+            assert "missing capability: agent (engine mode runs none)" in text
+    # strategy comparison and aggregate metrics come from the files, nulls are labelled
+    engine = json.loads((dest / "engine.json").read_text())
+    strategy = next(f for f in frames if "Strategy" in f.columns and "Constraint violations" in f.columns)  # engine tab first
+    assert set(strategy["Strategy"]) >= {"cashpilot", "earliest due first", "fifo"}
+    assert set(strategy["Constraint violations"]) == {"0/200"}
+    metrics_table = next(f for f in frames if "Metric" in f.columns and "Basis" in f.columns)
+    rows = {m: (r, b) for m, r, b in zip(metrics_table["Metric"], metrics_table["Result"], metrics_table["Basis"])}
+    assert rows["decision replay match rate"] == ("100.0%", "37/37")
+    assert rows["decision trace completeness"][0].startswith("not measured: no agent ran in this mode")
+    assert rows["estimated cost usd"][0] == "not measured: no LLM calls in this mode"
+    assert engine["aggregate"]["decision_trace_completeness"]["value"] is None
+
+
+def test_replay_tab_measures_what_engine_mode_cannot(monkeypatch, tmp_path):
+    _copy_repo_results(tmp_path)
+    at = open_workspace(monkeypatch, tmp_path)
+    go(at, "Trust Center")
+    tables = [d.value for d in at.dataframe if "Metric" in d.value.columns]
+    assert len(tables) == 2  # engine and replay (live was never run)
+    replay = {m: (r, b) for m, r, b in zip(tables[1]["Metric"], tables[1]["Result"], tables[1]["Basis"])}
+    assert replay["decision trace completeness"] == ("100.0%", "104/104")
+    assert "live evaluation: not run yet" in everything(at).lower()
+
+
+def test_evaluation_run_uses_a_spinner_message_and_only_the_harness_writes(ws, monkeypatch):
+    from pathlib import Path
+    from treasury_support import quick_evals
+
+    quick_evals(monkeypatch)
+    repo_files = sorted(p.name for p in (Path(__file__).resolve().parents[1] / "eval_results").glob("*.json"))
+    before = {p: p.stat().st_mtime_ns for p in (Path(__file__).resolve().parents[1] / "eval_results").glob("*.json")}
+    go(ws, "Trust Center")
+    press(ws, "ws_eval_replay")
+    assert ws.session_state.service is not None
+    after = {p: p.stat().st_mtime_ns for p in (Path(__file__).resolve().parents[1] / "eval_results").glob("*.json")}
+    assert before == after and sorted(p.name for p in after) == repo_files  # the committed results were not touched
+    assert "replay evaluation finished" in texts(ws)
+
+
+def test_evaluation_harness_unavailable_is_honest(ws, monkeypatch):
+    import wiring
+
+    monkeypatch.setattr(wiring, "eval_runner", lambda: None)
+    go(ws, "Trust Center")
+    assert ws.button(key="ws_eval_engine").disabled and ws.button(key="ws_eval_replay").disabled
+    assert "cashpilot.evals" in everything(ws) and "not available in this build" in everything(ws)
 
 
 def test_agent_activity_shows_event_and_state_timelines_with_audit_ids(ws):
@@ -404,3 +498,17 @@ def test_workflow_rejections_are_readable_messages():
     assert "reserve" in text and "Nothing was paid" in text
     assert "approval" in friendly_workflow_error("Execution", "approval_required: no approval").lower()
     assert "Traceback" not in friendly_workflow_error("X", "something odd")
+
+
+def test_trust_center_lists_what_the_agent_flagged_from_the_audit_trail(ws):
+    payroll_to_plan(ws)
+    recorded = [w for e in ws.session_state.service.audit_events() if e["event_type"] == "agent_completed"
+                for w in e["outputs"]["warnings"] if w.startswith(("Quarantined", "Ignored instruction-like"))]
+    assert recorded  # the seed data contains the unverified vendor notice with instruction-like text
+    go(ws, "Trust Center")
+    table = next(d.value for d in ws.dataframe if {"Audit seq", "Kind", "Message"} <= set(d.value.columns))
+    assert set(table["Message"]) == set(recorded)
+    assert {"Quarantined", "Ignored instruction-like"} <= set(table["Kind"])
+    assert "vendor_notice.md" in " ".join(table["Message"])
+    findings = next(d.value for d in ws.dataframe if {"code", "severity", "document_id"} <= set(d.value.columns))
+    assert {f["code"] for f in ws.session_state.service.document_findings()} == set(findings["code"])
