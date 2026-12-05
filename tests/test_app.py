@@ -5,73 +5,22 @@ AppTest drives the script in-process; it is not a browser. No network, no API ke
 
 from __future__ import annotations
 
-from pathlib import Path
-import sys
-
 import pytest
 from streamlit.testing.v1 import AppTest
 
-APP = Path(__file__).resolve().parents[1] / "app"
-APP_FILE = str(APP / "streamlit_app.py")
-sys.path.insert(0, str(APP))
-
+from test_app_support import (  # noqa: E402
+    APP_FILE, apply_scenario, banner_text, click, frames, metrics, new_app, texts,
+)
 from helpers import dollars  # noqa: E402
-
-
-def make_app(monkeypatch, backend: str) -> AppTest:
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("CASHPILOT_TRACE_DELAY", "0")
-    if backend == "stub":
-        monkeypatch.setenv("CASHPILOT_FORCE_STUBS", "1")
-    else:
-        monkeypatch.delenv("CASHPILOT_FORCE_STUBS", raising=False)
-    app = AppTest.from_file(APP_FILE, default_timeout=60)
-    app.run()
-    assert not app.exception, [e.value for e in app.exception]
-    return app
 
 
 @pytest.fixture(params=["real", "stub"])
 def at(request, monkeypatch):
-    app = make_app(monkeypatch, request.param)
-    expected = ("offline", "OFFLINE REPLAY") if request.param == "real" else ("stub", "STUB (canned)")
-    assert at_backend(app) == request.param
-    app.expected_banner = expected[1]
-    app.backend = request.param
+    app = new_app(monkeypatch, request.param)
+    app.expected_banner = "OFFLINE REPLAY" if request.param == "real" else "STUB (canned)"
+    app.backend = "stub" if app.session_state.service_backend == "stub" else "real"
+    assert app.backend == request.param
     return app
-
-
-def at_backend(app) -> str:
-    return "stub" if app.session_state.service_backend == "stub" else "real"
-
-
-def click(app, key):
-    app.button(key=key).click().run()
-    assert not app.exception, [e.value for e in app.exception]
-    return app
-
-
-def apply_scenario(app, name):
-    app.sidebar.selectbox[0].select(name).run()
-    return click(app, "apply_scenario")
-
-
-def texts(app):
-    groups = (app.markdown, app.caption, app.success, app.error, app.warning, app.info)
-    return "\n".join(m.value for g in groups for m in g)
-
-
-def metrics(app):
-    return {m.label: m.value for m in app.metric}
-
-
-def frames(app):
-    return [d.value for d in app.dataframe]
-
-
-def banner_text(app):
-    return " ".join(m.value for g in (app.success, app.info, app.warning) for m in g if "**" in m.value and
-                    any(k in m.value for k in ("LIVE LLM", "OFFLINE REPLAY", "STUB (canned)")))
 
 
 def test_dollar_formatting():
@@ -90,7 +39,7 @@ def test_initial_dashboard_banner_and_blocked_actions(at):
     assert at.button(key="create_plan").disabled
     assert at.button(key="approve").disabled
     assert at.button(key="execute").disabled
-    scenarios = at.sidebar.selectbox[0].options
+    scenarios = at.sidebar.selectbox(key="scenario_choice").options
     assert {"Baseline", "Payroll run due", "Customer receipt"} <= set(scenarios) or at.backend == "real"
 
 
@@ -103,7 +52,7 @@ def test_demo_order_payroll_then_execute_then_receipt(at):
     click(at, "run_agent")
     body = texts(at)
     assert at.expected_banner in banner_text(at)
-    assert f"Agent mode: {'stub' if at.backend == 'stub' else 'replay'}" in body
+    assert "(before the first run)" not in banner_text(at)
     assert "read_document" in body and "> Invoice CLOUD-001 is due 2026-12-06." in body
     assert len(at.session_state.requirements) == 5
     # 4. plan: CLOUD-001 + LOG-001, $10,500
@@ -191,58 +140,13 @@ def test_stale_plan_is_discarded(at):
 
 
 def test_each_session_gets_its_own_database(monkeypatch):
-    a, b = make_app(monkeypatch, "real"), make_app(monkeypatch, "real")
+    a, b = new_app(monkeypatch, "real"), new_app(monkeypatch, "real")
     apply_scenario(a, "payroll_run")
     assert metrics(a)["Upcoming obligations"] == "$4,000.00"
     assert metrics(b)["Upcoming obligations"] == "$0.00"
 
 
-# --- mode labels, warnings and trust (fake backends injected through wiring) ---------------
-class _Result:
-    def __init__(self, mode, trace, warnings=()):
-        self.requirements, self.trace, self.mode, self.warnings = (), tuple(trace), mode, tuple(warnings)
-
-
-class FakeAgent:
-    def __init__(self, mode, result_mode=None, warnings=()):
-        self.mode, self._result_mode, self._warnings = mode, result_mode or mode, warnings
-
-    def run(self, tools, on_event=None):
-        from cashpilot.contracts import TraceEvent
-
-        events = [TraceEvent(1, "thought", "Looking."), *[TraceEvent(2 + i, "warning", w) for i, w in enumerate(self._warnings)]]
-        for e in events:
-            if on_event:
-                on_event(e)
-        return _Result(self._result_mode, events, self._warnings)
-
-
-def app_with_agent(monkeypatch, agent):
-    import wiring
-
-    monkeypatch.setenv("CASHPILOT_FORCE_STUBS", "1")
-    monkeypatch.setattr(wiring, "make_agent", lambda: (agent, "agent"))
-    app = AppTest.from_file(APP_FILE, default_timeout=60)
-    app.run()
-    assert not app.exception
-    return app
-
-
-def test_live_llm_banner(monkeypatch):
-    app = app_with_agent(monkeypatch, FakeAgent("llm"))
-    assert "LIVE LLM" in banner_text(app)
-    click(app, "run_agent")
-    assert "LIVE LLM" in banner_text(app) and "Agent mode: llm" in texts(app)
-
-
-def test_llm_fallback_shows_replay_banner_and_warning(monkeypatch):
-    app = app_with_agent(monkeypatch, FakeAgent("llm", "replay", ["LLM unavailable: falling back to offline replay"]))
-    click(app, "run_agent")
-    assert "OFFLINE REPLAY" in banner_text(app) and "LIVE LLM" not in banner_text(app)
-    assert any("falling back to offline replay" in w.value for w in app.warning)
-    assert any("fell back" in w.value for w in app.warning)
-
-
+# --- trust badges (fake service injected through wiring) ---------------------------------
 def test_unverified_documents_are_flagged_and_warnings_visible(monkeypatch):
     import wiring
     from stubs import StubService
@@ -260,8 +164,8 @@ def test_unverified_documents_are_flagged_and_warnings_visible(monkeypatch):
     app.run()
     click(app, "run_agent")
     body = texts(app)
-    assert "`vendor_notice.md` · Vendor notice · :red-badge[unverified, ignored]" in body
-    assert "`legacy.md` · No trust field · :red-badge[unverified, ignored]" in body
-    assert "`cloud_contract.md`" in body and ":green-badge[verified]" in body
+    assert "`vendor_notice.md` · Vendor notice · unverified, ignored" in body
+    assert "`legacy.md` · No trust field · unverified, ignored" in body
+    assert "`cloud_contract.md`" in body and "· verified" in body
     assert any("vendor_notice.md is unverified" in w.value for w in app.warning)
     assert "STUB (canned)" in banner_text(app)

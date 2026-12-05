@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 def dollars(cents: int | None) -> str:
@@ -85,13 +86,54 @@ def run_key_for(plan_id: str) -> str:
 
 
 # --- mode, trust and explanation helpers --------------------------------------
+# kind (theme banner class), title, explanation. Static strings only.
 MODE_BANNERS = {
-    "llm": ("success", "🟢 LIVE LLM", "A language model is reading the documents through read-only tools. "
+    "llm": ("llm", "LIVE LLM", "A language model is reading the documents through read-only tools. "
             "It only proposes requirements; the deterministic engine decides every amount."),
-    "replay": ("info", "🔵 OFFLINE REPLAY", "Deterministic parsing, not an LLM: no API key is set or the LLM is unavailable. "
+    "replay": ("replay", "OFFLINE REPLAY", "Deterministic parsing, not an LLM: no API key is set or the LLM is unavailable. "
                "It still calls the read-only tools and emits a real trace."),
-    "stub": ("warning", "🟠 STUB (canned)", "The real agent is not wired in. A canned trace is replayed for demo purposes."),
+    "stub": ("stub", "STUB (canned)", "The real agent is not wired in. A canned trace is replayed for demo purposes."),
 }
+
+TRUST_LABELS = {"verified": "verified", "corroborated": "corroborated", "unverified": "unverified, ignored"}
+
+CONNECTION_MESSAGES = {
+    "ok": ("success", "Connection successful. The key works with the selected model."),
+    "empty_key": ("warning", "Enter an API key first."),
+    "invalid_key": ("error", "OpenAI rejected this key. Check that it is correct and still active."),
+    "permission_denied": ("error", "This key is not permitted to use that model or project."),
+    "model_not_found": ("error", "This key cannot access the selected model. Pick another model."),
+    "rate_limited": ("warning", "Rate limit or quota reached on this OpenAI account. Try again later or check billing."),
+    "timeout": ("warning", "OpenAI did not respond in time. Try again."),
+    "network": ("warning", "Could not reach OpenAI. Check the network connection."),
+    "unavailable": ("info", "Live LLM is not available in this build; offline replay is used."),
+}
+_UNKNOWN_CONNECTION = ("error", "The connection test failed for an unexpected reason.")
+
+_KEY_LIKE = re.compile(r"sk-[A-Za-z0-9_\-]{6,}")
+
+
+def connection_message(code: str) -> tuple[str, str]:
+    """(streamlit level, friendly text) for a ConnectionResult code. Never uses raw exception text."""
+    return CONNECTION_MESSAGES.get(code, _UNKNOWN_CONNECTION)
+
+
+def scrub(text: Any, key: str | None = None) -> str:
+    """Redact the user's API key (and anything shaped like one) from text before display."""
+    out = str(text)
+    if key:
+        out = out.replace(key, "[redacted]")
+    return _KEY_LIKE.sub("[redacted]", out)
+
+
+def scrub_obj(value: Any, key: str | None = None) -> Any:
+    if isinstance(value, str):
+        return scrub(value, key)
+    if isinstance(value, dict):
+        return {k: scrub_obj(v, key) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub_obj(v, key) for v in value]
+    return value
 
 
 def trust_map(documents: list[dict]) -> dict[str, str]:
@@ -107,17 +149,6 @@ def requirement_trust(requirement: Any, trust: dict[str, str]) -> str:
     if by and trust.get(by) == "verified":
         return "corroborated"
     return "unverified"
-
-
-TRUST_BADGES = {
-    "verified": ":green-badge[verified]",
-    "corroborated": ":blue-badge[corroborated]",
-    "unverified": ":red-badge[unverified, ignored]",
-}
-
-
-def trust_badge(level: str | None) -> str:
-    return TRUST_BADGES.get(level or "unverified", TRUST_BADGES["unverified"])
 
 
 def deferred_label(reason: str) -> str:
