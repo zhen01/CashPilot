@@ -27,7 +27,7 @@ POLICY_VERSION = "cashpilot-policy-1"
 OBJECTIVE = "maximize documented avoidable cost under protected cash"
 
 _ERROR_CODES = (
-    ("approval invalidated", "approval_invalidated"),
+    ("approval revoked", "approval_revoked"), ("approval invalidated", "approval_invalidated"),
     ("approval required", "approval_required"), ("unknown plan", "unknown_plan"), ("stale", "plan_stale"),
     ("changed since planning", "evidence_changed"), ("missing required evidence", "missing_evidence"),
     ("missing source evidence", "missing_evidence"), ("do not match evidence", "evidence_mismatch"),
@@ -731,6 +731,9 @@ class CashPilotService:
         existing = {row["idempotency_key"] for row in self.engine.ledger()}
         replayed = bool(keys) and all(key in existing for key in keys)
         if not replayed:
+            revoked = (meta["approval"] or {}).get("revoked")
+            if revoked:
+                raise ValidationError(f"approval revoked: {revoked['reason']}; approve the plan again to authorize it")
             if meta["status"] == "superseded":
                 if meta["approval"] and not meta["approval"]["valid"]:
                     raise ValidationError(f"approval invalidated: {meta['superseded_reason']}; the plan is stale, replan and approve again")
@@ -1170,6 +1173,32 @@ class CashPilotService:
             meta["approval"] = {"event_id": event["event_id"], "approver": event["actor"], "ts": event["ts"], "valid": True}
             return {"plan_id": plan_id, "approver": event["actor"], "ts": event["ts"], "event_id": event["event_id"]}
 
+    def revoke_approval(self, plan_id: str, reason: str) -> JsonDict:
+        """Withdraw a plan's approval (idempotent). Records `approval_revoked`; `execute` then fails with `approval_revoked`.
+
+        Returns `{plan_id, revoked}`: `revoked` is True while this plan's approval is in the revoked state (this call or an
+        earlier one; only the first call records an event) and False when there was no live approval to revoke (never
+        approved, already invalidated by a state change, or already executed). An explicit `approve` authorizes it again.
+        """
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValidationError("reason must be a non-empty string")
+        with self._lock:
+            meta = self._plan_meta.get(plan_id) if isinstance(plan_id, str) else None
+            if meta is None:
+                raise ValidationError("unknown plan_id; create a new plan")
+            approval = meta["approval"]
+            if approval and approval.get("revoked"):
+                return {"plan_id": plan_id, "revoked": True}
+            if not approval or not approval["valid"] or meta["status"] != "current":
+                return {"plan_id": plan_id, "revoked": False}
+            event = self._audit.append(
+                "approval_revoked", run_id=meta["run_id"], parent_event_id=approval["event_id"], plan_id=plan_id,
+                component="human", policy_version=self.policy_version,
+                inputs={"reason": reason}, outputs={"approver": approval["approver"], "plan_fingerprint": meta["fingerprint"]})
+            approval["valid"] = False
+            approval["revoked"] = {"event_id": event["event_id"], "reason": reason, "ts": event["ts"]}
+            return {"plan_id": plan_id, "revoked": True}
+
     def audit_events(self, run_id: str | None = None) -> list[JsonDict]:
         return self._audit.events(run_id)
 
@@ -1204,7 +1233,8 @@ class CashPilotService:
         parent = next((e for e in events if run_started and e["event_id"] == run_started["parent_event_id"]), None)
         trigger = parent if parent and parent["event_type"] == "workflow_event_received" else run_started
         workflow = [e for e in run_events if e["event_type"] == "workflow_transition"]
-        invalidations = [e for e in same if e["event_type"] == "approval_invalidated" and e["plan_id"] == pay["plan_id"]]
+        invalidations = [e for e in same if e["event_type"] in ("approval_invalidated", "approval_revoked")
+                         and e["plan_id"] == pay["plan_id"]]
         tool_calls = [e for e in run_events if e["event_type"] in ("tool_call", "tool_result", "tool_error")]
         claims = [e for e in run_events if e["event_type"] == "claim_decision" and e["inputs"].get("invoice_id") == invoice_id]
         plan_event, approval = latest("plan_created"), latest("plan_approved")
