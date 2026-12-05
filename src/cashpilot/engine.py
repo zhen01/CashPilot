@@ -207,6 +207,15 @@ class CashEngine:
             return "corroborated"
         return "unverified"
 
+    def validate_requirement(self, requirement: Requirement) -> str:
+        """Run the per-requirement evidence checks; returns its trust level or raises ValidationError."""
+        state = self.state()
+        invoice = next((i for i in self.outstanding() if i["id"] == requirement.invoice_id), None)
+        if invoice is None:
+            raise ValidationError("requirement invoice is not outstanding")
+        self._candidate(invoice, requirement, state["as_of"])
+        return self.trust_of(requirement)
+
     def candidates(self, requirements: list[Requirement]) -> list[tuple[str, int, int]]:
         """Per outstanding invoice: (invoice_id, payment amount, documented avoidable cost)."""
         return self._candidates(requirements)

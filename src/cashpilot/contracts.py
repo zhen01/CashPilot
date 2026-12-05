@@ -35,6 +35,7 @@ class TraceEvent:
     content: str
     tool: str | None = None
     arguments: JsonDict = field(default_factory=dict)
+    call_id: str | None = None  # links a tool_call to its tool_result
 
     def to_dict(self) -> JsonDict:
         return asdict(self)
@@ -92,3 +93,21 @@ class Agent(Protocol):
         tools: ReadOnlyTools,
         on_event: Callable[[TraceEvent], None] | None = None,
     ) -> AgentResult: ...
+
+
+@runtime_checkable
+class Auditable(Protocol):
+    """Optional audit capability (see AGENTS.md, 'Audit trail contract').
+
+    Implemented by cashpilot.service.CashPilotService. The UI must degrade
+    gracefully (hide audit views) when a Service does not implement it.
+    """
+
+    def begin_run(self, trigger: str = "manual", actor: str = "demo-session") -> str: ...
+    def tools_for_run(self, run_id: str) -> ReadOnlyTools: ...
+    def record_agent_result(self, run_id: str, result: AgentResult) -> None: ...
+    def approve(self, plan_id: str, approver: str) -> JsonDict: ...
+    def audit_events(self, run_id: str | None = None) -> list[JsonDict]: ...
+    def verify_audit(self) -> JsonDict: ...
+    def export_audit(self) -> str: ...
+    def decision_passport(self, payment_id: int) -> JsonDict: ...

@@ -47,6 +47,10 @@ Verbatim evidence only proves that a sentence exists in a file. Each document ha
 
 ## Demo sequence
 
+**Treasury workspace (recommended hackathon demo):** Click **Investigate & optimize** on Overview to get a baseline recommendation. Open **Scenario & reset** in the sidebar, choose **Payroll run due**, and click **Publish event & replan**. A synthetic event triggers a new audited investigation and optimizer run; the side-by-side decision impact shows which payments changed and why. The superseded plan cannot execute, even if cash later returns to the same state. Open Payments to review and explicitly approve the replacement, then execute in the sandbox. In Trust Center, inspect Decision Passports and verify/export the audit chain. This is a session-local simulated event workflow, not a live bank feed or background monitoring service.
+
+The older single-page UI remains available via `app/legacy_app.py` for manual step-by-step investigation and the following demo sequence:
+
 1. Dashboard: $25,000 cash, $10,000 reserve, five invoices. Note the agent-mode banner.
 2. Apply scenario **payroll_run** (a $4,000 obligation) **before** executing.
 3. Run the agent and read the trace, evidence, and trust badges. The unverified vendor notice is flagged and ignored.
@@ -67,6 +71,16 @@ result = build_agent().run(service)   # trace + cited requirements
 plan = service.plan(list(result.requirements))
 service.execute(plan["plan_id"], run_key="demo-001")
 ```
+
+## Audit trail and decision passport
+
+Every sandbox payment is traceable from the business event to the reconciled ledger. The service records events itself (tool calls, documents with SHA-256 hashes, claim decisions, optimizer inputs, policy checks, approval, execution, reconciliation) in a separate append-only SQLite audit store, linked by one `run_id` per investigation.
+
+- In the **Ledger**, expand a row to see its **Decision passport**. Recorded events and generated explanations are shown separately.
+- **Approve** records a demo-session identity (`demo-session:<id>`). This is a label, not authentication. Execution is blocked and recorded as rejected without approval, or if cited evidence changed or disappeared.
+- **Verify audit trail** checks a SHA-256 hash chain. The audit trail is **tamper-evident, not tamper-proof**: it detects edits, deletions and reordering, but not a fully rewritten chain or a truncated tail. Keep a `head_hash` elsewhere as an anchor.
+- API keys are redacted before anything is stored or exported; model reasoning text is never stored.
+- Lifetime: the audit store is in memory (per session) by default. With a file-backed `CashPilotService(db_path=...)` it lives in `<db_path>.audit.sqlite` and survives restarts and Reset. The financial database is re-seeded on restart or Reset, so earlier payments stay in the audit/export but not in the live ledger.
 
 ## Limits (MVP)
 

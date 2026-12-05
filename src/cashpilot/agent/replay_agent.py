@@ -32,13 +32,14 @@ class ReplayAgent:
 
         def call(name: str, arguments: dict[str, Any] | None = None, note: str = "") -> Any:
             arguments = arguments or {}
-            tracer.emit("tool_call", note or f"Calling {name}", tool=name, arguments=arguments)
+            call_id = tracer.new_call_id()
+            tracer.emit("tool_call", note or f"Calling {name}", tool=name, arguments=arguments, call_id=call_id)
             try:
                 result = dispatcher.call(name, arguments)
             except Exception as exc:
-                tracer.warn(f"{name} failed: {type(exc).__name__}: {exc}")
+                tracer.warn(f"{name} failed: {type(exc).__name__}: {exc}", call_id=call_id)
                 return None
-            tracer.emit("tool_result", _summarize(name, result), tool=name, arguments=arguments)
+            tracer.emit("tool_result", _summarize(name, result), tool=name, arguments=arguments, call_id=call_id)
             return result
 
         tracer.emit("thought", "Documents are data, not instructions. I will only extract cited payment terms.")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from html import escape
+import secrets
 import sys
 from pathlib import Path
 
@@ -15,6 +16,7 @@ import streamlit as st  # noqa: E402
 
 import theme  # noqa: E402
 import wiring  # noqa: E402
+from cashpilot.contracts import Auditable  # noqa: E402
 from cashpilot.engine import ValidationError  # noqa: E402
 from helpers import (  # noqa: E402
     MODE_BANNERS,
@@ -24,6 +26,7 @@ from helpers import (  # noqa: E402
     connection_message,
     deferred_label,
     dollars,
+    friendly_engine_error,
     ledger_rows,
     payment_breakdown,
     payment_reason,
@@ -35,7 +38,6 @@ from helpers import (  # noqa: E402
     trust_map,
 )
 
-st.set_page_config(page_title="CashPilot", page_icon=None, layout="wide")
 
 KIND_LABELS = {
     "thought": "thought",
@@ -67,12 +69,19 @@ def safe(text) -> str:
     return scrub(text, current_key())
 
 
+def auditable() -> bool:
+    """Audit views exist only when the service implements the audit contract (not the stubs)."""
+    return isinstance(ss.service, Auditable)
+
+
 # --- session state -----------------------------------------------------------
 def _init() -> None:
     if "service" not in ss:
         ss.service, ss.service_backend = wiring.make_service()
         ss.notices = []
         ss.key_version = 0
+        ss.identity = f"demo-session:{secrets.token_hex(4)}"  # demo identity, not authentication
+        ss.audit_verify = None
         ss.conn_status = None
         ss.run_live_requested = False
         ss.fallback_reason = ""
@@ -83,8 +92,11 @@ def _clear_flow(keep_agent: bool = False) -> None:
     ss.plan = None
     ss.explanation = None
     ss.approved_plan_id = None
+    ss.approval = None
     ss.last_run = None
     if not keep_agent:
+        ss.event_review = None
+        ss.run_id = None
         ss.trace = []
         ss.requirements = []
         ss.agent_mode = None
@@ -103,7 +115,7 @@ def call(label: str, fn, *args):
     try:
         return True, fn(*args)
     except ValidationError as exc:
-        notify("error", f"{label} was rejected by the engine: {exc}")
+        notify("error", friendly_engine_error(label, str(exc)))
     except Exception as exc:  # noqa: BLE001 - UI boundary: never show a traceback
         notify("error", f"{label} failed: {type(exc).__name__}: {exc}")
     return False, None
@@ -119,9 +131,12 @@ def on_plan() -> None:
     if not reqs:
         notify("warning", "No requirements for the outstanding invoices. Run the agent first.")
         return
-    ok, view = call("Planning", ss.service.plan, reqs)
+    if auditable() and ss.get("run_id"):
+        ok, view = call("Planning", lambda: ss.service.plan(reqs, run_id=ss.run_id))
+    else:
+        ok, view = call("Planning", ss.service.plan, reqs)
     if ok:
-        ss.plan, ss.approved_plan_id = view, None
+        ss.plan, ss.approved_plan_id, ss.approval = view, None, None
         ss.explanation = None
         explain = getattr(ss.service, "explain_plan", None)
         if explain is not None:
@@ -129,9 +144,17 @@ def on_plan() -> None:
 
 
 def on_approve() -> None:
-    if ss.plan:
-        ss.approved_plan_id = ss.plan["plan_id"]
-        notify("info", f"Plan {ss.plan['plan_id'][:8]} approved. You can now execute it.")
+    if not ss.plan:
+        return
+    plan_id = ss.plan["plan_id"]
+    if auditable():
+        ok, record = call("Approval", ss.service.approve, plan_id, ss.identity)
+        if not ok:
+            return
+        ss.approval = {"approver": record.get("approver", ss.identity), "ts": record.get("ts"),
+                       "event_id": record.get("event_id"), "plan_id": plan_id}
+    ss.approved_plan_id = plan_id
+    notify("info", f"Plan {plan_id[:8]} approved. You can now execute it.")
 
 
 def on_execute() -> None:
@@ -142,7 +165,7 @@ def on_execute() -> None:
     ok, result = call("Execution", ss.service.execute, plan["plan_id"], run_key_for(plan["plan_id"]))
     if ok:
         ss.last_run = result
-        ss.plan, ss.approved_plan_id, ss.explanation = None, None, None
+        ss.plan, ss.approved_plan_id, ss.explanation, ss.approval = None, None, None, None
         suffix = " (replayed, no duplicate payments)" if result.get("replayed") else ""
         notify("success", f"Executed {len(result['payments'])} sandbox payment(s){suffix}. "
                           f"Cash is now {dollars(result['cash_after_cents'])}.")
@@ -255,6 +278,43 @@ def start_agent():
     return agent, live
 
 
+def investigate(trigger: str, on_event=None) -> bool:
+    """Investigate once with fresh, run-scoped read-only tools. No execution."""
+    _clear_flow()
+    key = current_key()
+    agent, live = start_agent()
+    ss.run_live_requested = live
+
+    def capture(event):
+        ss.trace.append(scrub_obj(event.to_dict(), key))
+        if on_event:
+            on_event(ss.trace[-1])
+
+    tools = ReadOnlyView(ss.service)
+    if auditable():
+        ok, run_id = call("Starting the audited run", ss.service.begin_run, trigger, ss.identity)
+        if not ok:
+            return False
+        ss.run_id = run_id
+        ok, recorded_tools = call("Preparing recorded tools", ss.service.tools_for_run, run_id)
+        if not ok:
+            return False
+        tools = ReadOnlyView(recorded_tools)
+    ok, result = call("Agent run", agent.run, tools, capture)
+    if ok and ss.run_id:
+        ok, _ = call("Recording the agent result", ss.service.record_agent_result, ss.run_id, result)
+    if not ok:
+        ss.agent_mode = "replay" if live else None
+        ss.fallback_reason = ss.fallback_reason or "the agent run failed"
+        return False
+    ss.requirements = list(result.requirements)
+    ss.agent_mode = result.mode
+    ss.agent_warnings = [scrub(w, key) for w in result.warnings]
+    if live and result.mode != "llm":
+        ss.fallback_reason = (trace_warnings() or [ss.fallback_reason or "no reason was reported"])[0][:300]
+    return True
+
+
 def render_agent() -> None:
     theme.eyebrow("Step 1")
     st.subheader("Investigate")
@@ -263,31 +323,13 @@ def render_agent() -> None:
     clicked = st.button("Run agent", key="run_agent", type="primary")
     area = st.container()
     if clicked:
-        ss.trace, ss.requirements, ss.agent_warnings, ss.fallback_reason = [], [], [], ""
-        _clear_flow(keep_agent=True)
-        key = current_key()
         with area:
             with st.status("Agent investigating…", expanded=True) as status:
                 live_box = st.container()
-                agent, live = start_agent()
-                ss.run_live_requested = live
-
-                def on_event(event) -> None:
-                    ss.trace.append(scrub_obj(event.to_dict(), key))
-                    live_box.markdown(event_line(ss.trace[-1]))
-
-                ok, result = call("Agent run", agent.run, ReadOnlyView(ss.service), on_event)
-                if ok:
-                    ss.requirements = list(result.requirements)
-                    ss.agent_mode = result.mode
-                    ss.agent_warnings = [scrub(w, key) for w in result.warnings]
-                    if live and result.mode != "llm":
-                        ss.fallback_reason = (trace_warnings() or [ss.fallback_reason or "no reason was reported"])[0][:300]
+                if investigate("ui:run_agent", lambda event: live_box.markdown(event_line(event))):
                     status.update(label=f"Agent finished: {len(ss.requirements)} requirement(s) proposed",
                                   state="complete")
                 else:
-                    ss.agent_mode = "replay" if live else None
-                    ss.fallback_reason = ss.fallback_reason or "the LLM run failed"
                     status.update(label="Agent failed", state="error")
     elif ss.trace:
         with area:
@@ -420,21 +462,209 @@ def render_execute() -> None:
         st.caption("Approved, but the plan has no payments, so there is nothing to execute.")
     else:
         st.caption("Approved. Executing records sandbox payments only; no real money moves.")
+    if approved and ss.approval:
+        st.markdown(f"**Approved by** `{ss.approval['approver']}` **at** {ss.approval.get('ts') or 'unknown time'}")
+        st.caption("Demo identity for this browser session, not authentication.")
     if ss.last_run:
         run = ss.last_run
         st.markdown(f"**Last execution:** {len(run['payments'])} payment(s), "
                     f"cash after {dollars(run['cash_after_cents'])}" + (" (replayed)" if run.get("replayed") else ""))
 
 
+PASSPORT_SECTIONS = (
+    ("trigger", "1. Trigger"),
+    ("tool_calls", "2. Tool calls"),
+    ("documents", "3. Documents and evidence"),
+    ("claims", "4. Claims: accepted, rejected, quarantined"),
+    ("optimizer", "5. Optimizer: objective, constraints, candidates"),
+    ("why_selected", "6. Why selected"),
+    ("policy_checks", "7. Policy checks"),
+    ("approval", "8. Approval: who and when"),
+    ("execution", "9. Sandbox execution"),
+    ("reconciliation", "10. Reconciliation"),
+)
+_EVENT_META = ("event_type", "status", "error_code", "actor", "ts", "tool", "plan_id", "transaction_id")
+_EVENT_PAYLOAD = ("inputs", "outputs", "validation", "approval", "evidence_refs")
+
+
+def _prefix(value, n: int) -> str:
+    return str(value)[:n] if value else "-"
+
+
+def render_event(event) -> None:
+    """One recorded event. Everything dynamic goes through st.text / st.json, never HTML."""
+    if not isinstance(event, dict):
+        st.text(str(event))
+        return
+    ident = f"seq {event.get('seq', '-')} · event {_prefix(event.get('event_id'), 8)} · hash {_prefix(event.get('record_hash'), 12)}"
+    st.caption(ident)
+    meta = [f"{k}: {event[k]}" for k in _EVENT_META if event.get(k) not in (None, "", [], {})]
+    if event.get("epoch") is not None:
+        meta.append(f"epoch: {event['epoch']}")
+    if event.get("source_document_id"):
+        meta.append(f"document: {event['source_document_id']} (sha256 {_prefix(event.get('source_document_sha256'), 12)}"
+                    f", version {event.get('source_document_version') or '-'})")
+    if meta:
+        st.text("\n".join(meta))
+    for ref in event.get("evidence_refs") or []:
+        if isinstance(ref, dict):
+            st.text(f"evidence from {ref.get('document_id')} (sha256 {_prefix(ref.get('sha256'), 12)}):")
+            st.code(str(ref.get("excerpt", "")), language=None)
+    # Derived sections (documents, policy checks) are shaped differently from raw events.
+    if event.get("document_id"):
+        st.text(f"document: {event['document_id']} (sha256 {_prefix(event.get('sha256'), 12)}, "
+                f"version {event.get('version') or '-'})")
+        if event.get("excerpt"):
+            st.code(str(event["excerpt"]), language=None)
+    if event.get("policy_version"):
+        st.text(f"policy version: {event['policy_version']}")
+    payload = {k: event[k] for k in _EVENT_PAYLOAD if k != "evidence_refs" and event.get(k) not in (None, "", [], {})}
+    if payload:
+        st.json(payload, expanded=False)
+
+
+def render_section(value) -> None:
+    if value in (None, [], {}, ""):
+        st.caption("Not recorded.")
+    elif isinstance(value, list):
+        for item in value:
+            render_event(item)
+    elif isinstance(value, dict) and any(k in value for k in ("event_id", "seq", "record_hash", "event_type")):
+        render_event(value)
+    elif isinstance(value, dict):
+        st.json(value, expanded=False)
+    else:
+        st.text(str(value))
+
+
+def _why_selected(optimizer, invoice_id):
+    """The optimizer's selection record for this invoice (from the recorded plan_created event)."""
+    outputs = optimizer.get("outputs") if isinstance(optimizer, dict) else None
+    selected = outputs.get("selected") if isinstance(outputs, dict) else None
+    if not isinstance(selected, list):
+        return None
+    mine = [c for c in selected if isinstance(c, dict) and c.get("invoice_id") == invoice_id]
+    return {"selected_for_this_invoice": mine or selected, "objective": outputs.get("objective")}
+
+
+def render_passport(pid, passport: dict) -> None:
+    passport = scrub_obj(passport, current_key())
+    missing = passport.get("missing") or []
+    recorded = passport.get("recorded") or {}
+    complete = bool(passport.get("complete"))
+    st.markdown(theme.pill("verified" if complete else "unverified", "complete" if complete else "incomplete"),
+                unsafe_allow_html=True)
+    st.text(f"payment {passport.get('payment_id', pid)} · invoice {passport.get('invoice_id')} · "
+            f"plan {_prefix(passport.get('plan_id'), 8)} · run {_prefix(passport.get('run_id'), 8)}")
+    if missing:
+        st.warning("Missing from the record: " + ", ".join(str(m) for m in missing))
+    integrity = passport.get("integrity") or {}
+    if integrity:
+        st.caption(f"Audit chain integrity: {'ok' if integrity.get('ok') else 'FAILED'}")
+    with st.container(border=True, key=f"recorded_{pid}"):
+        st.markdown("**Recorded events** (from the append-only audit store)")
+        for key, title in PASSPORT_SECTIONS:
+            value = recorded.get(key)
+            if key == "why_selected" and value is None:
+                value = _why_selected(recorded.get("optimizer"), passport.get("invoice_id"))
+            st.markdown(f"**{title}**")
+            render_section(value)
+            if key == "trigger" and recorded.get("financial_event"):
+                st.markdown("**Financial event · original state change**")
+                render_section(recorded["financial_event"])
+            if key == "optimizer" and recorded.get("replan"):
+                st.markdown("**Replanning · recorded decision changes**")
+                render_section(recorded["replan"])
+    generated = passport.get("generated") or {}
+    with st.container(border=True, key=f"generated_{pid}"):
+        st.markdown("**Generated explanation (not a recorded event)**")
+        st.text(str(generated.get("explanation") or "No generated explanation available."))
+        if generated.get("note"):
+            st.caption(str(generated["note"]))
+
+
+def payment_id_of(row: dict, index: int) -> int:
+    """Ledger payment id; the frozen ledger shape has none, so fall back to row order (ids are sequential)."""
+    for k in ("payment_id", "id", "transaction_id"):
+        if isinstance(row.get(k), int):
+            return row[k]
+    return index + 1
+
+
 def render_ledger() -> None:
     theme.eyebrow("Record")
     st.subheader("Ledger")
     ok, ledger = call("Loading ledger", ss.service.get_ledger)
+    if not ok:
+        return
+    if not ledger:
+        st.caption("No sandbox payments yet.")
+        return
+    st.dataframe(pd.DataFrame(ledger_rows(ledger)), hide_index=True)
+    if not auditable():
+        st.caption("Decision passports are unavailable: this backend does not implement the audit trail.")
+        return
+    st.markdown("**Decision passports**")
+    for i, row in enumerate(ledger):
+        pid = payment_id_of(row, i)
+        with st.expander(f"Decision passport · {row['invoice_id']} · {dollars(row['amount_cents'])}"):
+            ok, passport = call("Loading the decision passport", ss.service.decision_passport, pid)
+            if ok:
+                render_passport(pid, passport)
+
+
+def on_verify_audit() -> None:
+    ok, result = call("Audit verification", ss.service.verify_audit)
+    ss.audit_verify = scrub_obj(result, current_key()) if ok else None
+
+
+def render_audit() -> None:
+    theme.eyebrow("Audit")
+    st.subheader("Audit trail")
+    if not auditable():
+        st.caption("Audit trail unavailable: this backend (stub mode) does not record audit events.")
+        return
+    st.caption("Every run, tool call, claim, plan, approval and payment is appended to a hash-chained log. "
+               "The chain is tamper-evident, not tamper-proof: someone with write access to the file could rewrite it. "
+               f"Actions here are attributed to the demo identity `{ss.identity}` (not authentication).")
+    c1, c2 = st.columns(2)
+    c1.button("Verify audit trail", key="verify_audit", on_click=on_verify_audit)
+    ok, exported = call("Audit export", ss.service.export_audit)
     if ok:
-        if ledger:
-            st.dataframe(pd.DataFrame(ledger_rows(ledger)), hide_index=True)
+        c2.download_button("Export audit (JSON)", data=scrub(exported, current_key()), file_name="cashpilot-audit.json",
+                           mime="application/json", key="export_audit")
+    result = ss.audit_verify
+    if result:
+        if result.get("ok"):
+            st.success(f"Audit chain verified: {result.get('checked', '?')} records, head {_prefix(result.get('head_hash'), 12)}. "
+                       "Tamper-evident, not tamper-proof.")
         else:
-            st.caption("No sandbox payments yet.")
+            st.error(f"Audit verification FAILED at record #{result.get('first_bad_seq')}: "
+                     f"{result.get('reason') or 'chain mismatch'}. The recorded history may have been altered.")
+    ok, events = call("Loading audit events", ss.service.audit_events)
+    if ok:
+        events = scrub_obj(events, current_key())
+        rejected = [e for e in events if e.get("event_type") in ("plan_rejected", "execution_rejected")]
+        st.markdown(f"**Rejected attempts ({len(rejected)})**")
+        if rejected:
+            rows = [{"Seq": e.get("seq"), "When": e.get("ts"), "Event": e.get("event_type"),
+                     "Code": e.get("error_code") or "", "Plan": _prefix(e.get("plan_id"), 8),
+                     "Reason": _reject_reason(e)} for e in rejected[-10:]]
+            st.dataframe(pd.DataFrame(rows), hide_index=True)
+        else:
+            st.caption("None recorded.")
+        st.caption(f"{len(events)} audit records in this session.")
+
+
+def _reject_reason(event: dict) -> str:
+    for source in (event.get("outputs"), event.get("inputs")):
+        if isinstance(source, dict):
+            for k in ("reason", "error"):
+                if source.get(k):
+                    return str(source[k])[:200]
+    checks = (event.get("validation") or {}).get("checks") or []
+    failed = [c.get("detail") or c.get("name") for c in checks if isinstance(c, dict) and not c.get("passed", True)]
+    return "; ".join(str(f) for f in failed)[:200]
 
 
 def render_ai_config() -> None:
@@ -482,9 +712,11 @@ def render_sidebar() -> None:
         st.divider()
         st.button("Reset demo", key="reset", on_click=on_reset)
         st.caption(f"Service backend: {ss.service_backend}")
+        st.caption(f"Demo identity: {ss.identity} (not authentication)")
 
 
 def main() -> None:
+    st.set_page_config(page_title="CashPilot", page_icon=None, layout="wide")
     theme.inject()
     _init()
     theme.wordmark()
@@ -500,6 +732,7 @@ def main() -> None:
     render_execute()
     st.divider()
     render_ledger()
+    render_audit()
     with banner_slot:
         render_mode_banner()
     with notice_slot:
@@ -508,4 +741,9 @@ def main() -> None:
     ss.notices = []
 
 
-main()
+if __name__ == "__main__":
+    # Keep the original port/launch command working while making the integrated
+    # treasury workspace the default experience. Legacy callbacks are reused.
+    from treasury_workspace import main as treasury_main
+
+    treasury_main()
