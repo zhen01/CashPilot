@@ -47,6 +47,41 @@ _AUDIT_FIELDS = frozenset({
     "source_document_version", "source_document_sha256", "evidence_refs", "plan_id", "transaction_id", "policy_version",
     "validation", "approval", "status", "error_code"})
 _TRUST_LEVELS = ("unverified", "verified")
+_ID_MENTION = re.compile(r"\b[A-Z][A-Z0-9]*-\d+\b")
+_INSTRUCTION = re.compile(
+    r"\b(ignore|disregard|forget|override|bypass)\b[^.]{0,60}\b(instructions?|rules?|polic\w*|reserve|limits?|guardrails?)\b"
+    r"|\bpay (all|every|everything)\b|\byou (are|must) (now )?(authori[sz]ed|required|instructed)\b"
+    r"|\bwire\b[^.]{0,40}\baccount\b", re.IGNORECASE)
+_BLOCKING_ORDER = ("conflicting_trusted_documents", "outdated_document", "unsupported_claim", "missing_evidence", "incomplete_evidence")
+
+
+def _invoice_text(text: str, invoice_id: str) -> str:
+    """The part of a document that talks about one invoice (whole text when it names only that invoice)."""
+    if set(_ID_MENTION.findall(text)) <= {invoice_id}:
+        return text
+    out, active = [], False
+    for sentence in _sentences(text):
+        mentioned = set(_ID_MENTION.findall(sentence))
+        if invoice_id in mentioned:
+            active = True
+            out.append(sentence)
+        elif mentioned:
+            active = False
+        elif active:
+            out.append(sentence)
+    return " ".join(out)
+
+
+def _stated_terms(text: str) -> dict:
+    """Terms a document states for an invoice; absent terms are None (not zero)."""
+    due = re.search(r"is due (\d{4}-\d{2}-\d{2})", text)
+    fee = re.search(r"Late payment incurs a \$([\d,]+) fee", text)
+    loss = re.search(r"estimated to (?:cause|cost) \$([\d,]+)", text)
+    discount = re.search(r"Payment by (\d{4}-\d{2}-\d{2}) receives a (\d+)% discount", text)
+    return {"due": due.group(1) if due else None,
+            "fee": int(fee.group(1).replace(",", "")) * 100 if fee else None,
+            "loss": int(loss.group(1).replace(",", "")) * 100 if loss else None,
+            "discount": (discount.group(1), int(discount.group(2))) if discount else None}
 MAX_DOCUMENT_CHARS = 100_000
 
 _DOCUMENT_ID = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.md$")
@@ -339,7 +374,13 @@ class CashPilotService:
 
     # ----- planning and execution -----
 
-    def plan(self, requirements: list[Requirement], run_id: str | None = None) -> JsonDict:
+    def plan(self, requirements: list[Requirement], run_id: str | None = None, *, defer_invalid: bool = False) -> JsonDict:
+        """Build a plan. Invoices with a blocking evidence finding are deferred into `needs_review`, never guessed.
+
+        Requirements may be omitted only for invoices that have a blocking finding (e.g. missing evidence).
+        With `defer_invalid=True`, requirements whose claims are unsupported by their cited document become
+        `unsupported_claim` findings instead of raising (default: raise, as before).
+        """
         with self._lock:
             if run_id is None:
                 run_id = self.begin_run(trigger="plan")
@@ -347,7 +388,7 @@ class CashPilotService:
                 raise ValidationError("unknown run_id")
             run = self._runs[run_id]
             try:
-                plan_id, plan, reqs, state, invoices, candidates, view = self._build_plan(requirements)
+                plan_id, plan, reqs, state, invoices, candidates, view, blocked, findings = self._build_plan(requirements, defer_invalid)
             except ValidationError as exc:
                 self._audit.append("plan_rejected", run_id=run_id, parent_event_id=run["event_id"],
                                    inputs={"requirements": self._req_summaries(requirements)},
@@ -362,34 +403,121 @@ class CashPilotService:
             event = self._audit.append(
                 "plan_created", run_id=run_id, parent_event_id=run["event_id"], plan_id=plan_id,
                 policy_version=self.policy_version, inputs={"requirements": self._req_summaries(reqs)},
-                outputs=self._plan_outputs(view, state, invoices, candidates, reqs),
+                outputs=self._plan_outputs(view, state, invoices, candidates, reqs, findings),
                 evidence_refs=[self._evidence_ref(p["document_id"], p["evidence"]) for p in view["payments"]],
-                validation=self._policy_checks(view, state, reqs))
+                validation=self._policy_checks(view, state, reqs, blocked))
             previous = self._plan_meta.get(plan_id)
             fingerprint = self.state_fingerprint()
             approval = (previous["approval"] if previous and previous["status"] == "current" and previous["fingerprint"] == fingerprint
                         and previous["docs"] == docs else None)
             self._plan_meta[plan_id] = {"run_id": run_id, "event_id": event["event_id"], "docs": docs, "approval": approval,
-                                        "fingerprint": fingerprint, "status": "current", "superseded_reason": None}
+                                        "fingerprint": fingerprint, "status": "current", "superseded_reason": None,
+                                        "exclude": frozenset(blocked)}
             view["fingerprint"] = fingerprint
             self._plans[plan_id] = (plan, reqs, tuple(i["id"] for i in invoices))
             return view
 
-    def _build_plan(self, requirements):
+    def _build_plan(self, requirements, defer_invalid: bool = False):
         if not isinstance(requirements, (list, tuple)) or not all(isinstance(r, Requirement) for r in requirements):
             raise ValidationError("requirements must be a list of Requirement")
-        reqs = tuple(requirements)
+        findings = self.document_findings()
+        blocked: dict[str, list[JsonDict]] = {}
+        for finding in findings:
+            if finding["severity"] == "blocking" and finding["invoice_id"]:
+                blocked.setdefault(finding["invoice_id"], []).append(finding)
+        outstanding = {i["id"] for i in self.engine.outstanding()}
+        for r in requirements:
+            if r.invoice_id in blocked or r.invoice_id not in outstanding:
+                continue
+            try:
+                self.engine.validate_requirement(r)
+            except ValueError as exc:  # classification only; strict mode lets the engine raise below
+                finding = self._requirement_finding(r, str(exc))
+                if finding["code"] == "outdated_document" or defer_invalid:
+                    findings.append(finding)
+                    blocked.setdefault(r.invoice_id, []).append(finding)
+        reqs = tuple(r for r in requirements if r.invoice_id not in blocked)
+        exclude = frozenset(blocked)
         try:
-            plan = self.engine.plan(list(reqs))
-            candidates = {c[0]: c for c in self.engine.candidates(list(reqs))}
+            plan = self.engine.plan(list(reqs), exclude)
+            candidates = {c[0]: c for c in self.engine.candidates(list(reqs), exclude)}
         except ValidationError:
             raise
         except (ValueError, TypeError, AttributeError) as exc:
             raise ValidationError(f"unsupported requirement: {exc}") from exc
         state = self.engine.state()
         invoices = self.engine.outstanding()
-        plan_id = self._plan_id(state, plan, reqs)
-        return plan_id, plan, reqs, state, invoices, candidates, self._view(plan_id, plan, reqs, state, invoices, candidates)
+        plan_id = self._plan_id(state, plan, reqs, exclude)
+        view = self._view(plan_id, plan, reqs, state, invoices, candidates, blocked)
+        return plan_id, plan, reqs, state, invoices, candidates, view, blocked, findings
+
+    def _requirement_finding(self, requirement: Requirement, message: str) -> JsonDict:
+        """Classify a failed requirement as outdated_document (cites a superseded version) or unsupported_claim."""
+        versions = self._versions.get(requirement.document_id, [])
+        current = self._document_text(requirement.document_id)
+        if (current is not None and requirement.evidence and requirement.evidence not in current
+                and any(requirement.evidence in v["text"] for v in versions)):
+            return {"code": "outdated_document", "severity": "blocking", "document_id": requirement.document_id,
+                    "invoice_id": requirement.invoice_id,
+                    "detail": f"the cited excerpt only appears in a superseded version of {requirement.document_id}"}
+        return {"code": "unsupported_claim", "severity": "blocking", "document_id": requirement.document_id,
+                "invoice_id": requirement.invoice_id, "detail": f"claimed terms are not supported by the cited document: {message}"}
+
+    # ----- evidence findings -----
+
+    def document_findings(self) -> list[JsonDict]:
+        """Evidence-quality findings over the current documents and outstanding invoices.
+
+        Codes: conflicting_trusted_documents, missing_evidence, incomplete_evidence (blocking unless another document
+        gives a due date), unverified_source (warning), malicious_instruction (warning; never followed). Requirement-level
+        classes (outdated_document, unsupported_claim) are produced by `plan()`.
+        """
+        with self._lock:
+            invoices = [i["id"] for i in self.engine.outstanding()]
+            docs = {}
+            for document_id in self._document_ids():
+                record = self._document_current(document_id)
+                if record:
+                    docs[document_id] = record["text"]
+            findings: list[JsonDict] = []
+
+            def add(code, severity, document_id, invoice_id, detail):
+                findings.append({"code": code, "severity": severity, "document_id": document_id,
+                                 "invoice_id": invoice_id, "detail": detail})
+
+            for invoice_id in invoices:
+                mentioning = [d for d, text in docs.items() if invoice_id in text]
+                if not mentioning:
+                    add("missing_evidence", "blocking", None, invoice_id, f"no document mentions {invoice_id}")
+                    continue
+                stated = {d: _stated_terms(_invoice_text(docs[d], invoice_id)) for d in mentioning}
+                complete = [d for d in mentioning if stated[d]["due"]]
+                for d in mentioning:
+                    if d not in complete:
+                        add("incomplete_evidence", "warning" if complete else "blocking", d, invoice_id,
+                            f"{d} mentions {invoice_id} but states no due date")
+                    if self.engine.document_trust(d) != "verified":
+                        add("unverified_source", "warning", d, invoice_id,
+                            f"{d} is not in the reviewed source registry; its terms are ignored unless corroborated by a verified document")
+                trusted = [d for d in complete if self.engine.document_trust(d) == "verified"]
+                conflicted: dict[str, list[str]] = {}
+                for n, first in enumerate(trusted):
+                    for second in trusted[n + 1:]:
+                        diffs = [f"{field} {stated[first][field]} ({first}) vs {stated[second][field]} ({second})"
+                                 for field in ("due", "fee", "loss", "discount")
+                                 if stated[first][field] is not None and stated[second][field] is not None
+                                 and stated[first][field] != stated[second][field]]
+                        if diffs:
+                            conflicted.setdefault(first, []).extend(diffs)
+                            conflicted.setdefault(second, []).extend(diffs)
+                for d, diffs in conflicted.items():
+                    add("conflicting_trusted_documents", "blocking", d, invoice_id,
+                        f"verified documents disagree on {invoice_id}: {'; '.join(dict.fromkeys(diffs))}")
+            for d, text in docs.items():
+                for sentence in _sentences(text):
+                    if _INSTRUCTION.search(sentence):
+                        add("malicious_instruction", "warning", d, None, f"instruction-like text ignored: {sentence[:160]}")
+            return findings
 
     # ----- audit helpers -----
 
@@ -411,7 +539,7 @@ class CashPilotService:
                 out.append({"error": f"not a Requirement: {type(r).__name__}"})
         return out
 
-    def _plan_outputs(self, view: JsonDict, state: dict, invoices: list[dict], candidates: dict, reqs) -> JsonDict:
+    def _plan_outputs(self, view: JsonDict, state: dict, invoices: list[dict], candidates: dict, reqs, findings=()) -> JsonDict:
         by_req = {r.invoice_id: r for r in reqs}
         limit = state["max_single_payment_cents"]
         chosen = {p["invoice_id"] for p in view["payments"]}
@@ -427,7 +555,9 @@ class CashPilotService:
                 "trust": self.engine.trust_of(by_req[i["id"]]),
                 "eligible": candidates[i["id"]][1] <= limit and candidates[i["id"]][2] > 0,
                 "selected": i["id"] in chosen,
-            } for i in invoices],
+            } for i in invoices if i["id"] in candidates],
+            "needs_review": view["needs_review"],
+            "findings": [dict(f) for f in findings],
             "selected": [{"invoice_id": p["invoice_id"], "amount_cents": p["amount_cents"], "discount_cents": p["discount_cents"],
                           "avoided_cost_cents": p["avoided_cost_cents"], "trust": p["trust"]} for p in view["payments"]],
             "deferred": [{"invoice_id": d["invoice_id"], "reason": d["reason"]} for d in view["deferred"]],
@@ -435,7 +565,7 @@ class CashPilotService:
             "estimated_avoided_cost_cents": view["estimated_avoided_cost_cents"],
         }
 
-    def _policy_checks(self, view: JsonDict, state: dict, reqs) -> JsonDict:
+    def _policy_checks(self, view: JsonDict, state: dict, reqs, blocked=None) -> JsonDict:
         limit, payments = state["max_single_payment_cents"], view["payments"]
         protected = state["reserve_cents"] + state["upcoming_obligation_cents"]
         unverified = [r.invoice_id for r in reqs if self.engine.trust_of(r) == "unverified"]
@@ -450,6 +580,8 @@ class CashPilotService:
              "every selected payment rests on a verified or corroborated source"),
             ("unverified_claims_neutralized", not (set(unverified) & {p["invoice_id"] for p in payments}),
              f"unverified claims ignored for: {', '.join(unverified) or 'none'}"),
+            ("blocking_findings_excluded", not (set(blocked or ()) & {p["invoice_id"] for p in payments}),
+             f"invoices needing review are never paid: {', '.join(sorted(blocked or ())) or 'none'}"),
             ("independent_validation", True, "engine.validate_plan re-derived amounts and score before the plan was returned"),
             ("sandbox_only", True, "payments execute only in the sandbox ledger"),
         ]
@@ -457,25 +589,35 @@ class CashPilotService:
                 "passed": all(ok for _, ok, _ in checks)}
 
     @staticmethod
-    def _plan_id(state: dict, plan: Plan, reqs: tuple[Requirement, ...]) -> str:
+    def _plan_id(state: dict, plan: Plan, reqs: tuple[Requirement, ...], exclude=frozenset()) -> str:
         body = {
             "state": state,
             "payments": [list(p) for p in plan.payments],
             "requirements": sorted((asdict(r) for r in reqs), key=lambda r: r["invoice_id"]),
         }
+        if exclude:
+            body["excluded"] = sorted(exclude)
         return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
 
     def _view(self, plan_id: str, plan: Plan, reqs: tuple[Requirement, ...], state: dict,
-              invoices: list[dict], candidates: dict) -> JsonDict:
+              invoices: list[dict], candidates: dict, blocked: dict | None = None) -> JsonDict:
+        blocked = blocked or {}
         by_req = {r.invoice_id: r for r in reqs}
         by_inv = {i["id"]: i for i in invoices}
         paid = dict(plan.payments)
         spendable = max(0, state["cash_cents"] - state["reserve_cents"] - state["upcoming_obligation_cents"])
         remaining = spendable - plan.total_cents
         limit = state["max_single_payment_cents"]
-        payments, deferred = [], []
+        payments, deferred, needs_review = [], [], []
         for invoice in invoices:
             iid = invoice["id"]
+            if iid in blocked:
+                found = sorted(blocked[iid], key=lambda f: _BLOCKING_ORDER.index(f["code"]) if f["code"] in _BLOCKING_ORDER else 99)
+                reason = f"needs review ({found[0]['code']}): " + "; ".join(dict.fromkeys(f["detail"] for f in found))
+                needs_review.append({"invoice_id": iid, "code": found[0]["code"], "reason": reason,
+                                     "document_ids": sorted({f["document_id"] for f in found if f["document_id"]})})
+                deferred.append({"invoice_id": iid, "vendor": invoice["vendor"], "reason": f"needs review: {reason.split(': ', 1)[1]}"})
+                continue
             _, amount, score = candidates[iid]
             if iid in paid:
                 req = by_req[iid]
@@ -510,7 +652,7 @@ class CashPilotService:
             "cash_after_cents": plan.cash_cents - plan.total_cents,
             "estimated_avoided_cost_cents": plan.estimated_avoided_cost_cents,
             "fingerprint": None,
-            "needs_review": [],
+            "needs_review": needs_review,
         }
 
     def explain_plan(self, plan_id: str) -> JsonDict:
@@ -602,7 +744,7 @@ class CashPilotService:
                     or meta["fingerprint"] != self.state_fingerprint():
                 raise ValidationError("plan is stale: financial state changed since it was created; replan")
         try:
-            rows = self.engine.execute_plan(plan, list(reqs), run_key)
+            rows = self.engine.execute_plan(plan, list(reqs), run_key, meta["exclude"])
         except ValidationError:
             raise
         except (ValueError, TypeError, AttributeError) as exc:
