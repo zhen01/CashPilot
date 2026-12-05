@@ -104,6 +104,13 @@ class AuditStore:
             self._epoch += 1
             return self._epoch
 
+    def has_event(self, event_id: str) -> bool:
+        if not isinstance(event_id, str) or not re.fullmatch(r"[0-9a-f]{32}", event_id):
+            return False
+        with self._lock:
+            return self._db.execute("SELECT 1 FROM audit WHERE payload LIKE ? LIMIT 1",
+                                    (f'%"event_id":"{event_id}"%',)).fetchone() is not None
+
     def count(self) -> int:
         with self._lock:
             return self._db.execute("SELECT COUNT(*) FROM audit").fetchone()[0]

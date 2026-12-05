@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from typing import Callable
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
@@ -63,6 +64,35 @@ def _load_trust(path: Path | None) -> dict[str, str]:
             if isinstance(name, str) and isinstance(entry, dict) and entry.get("trust") == "verified"}
 
 
+def _load_kinds(path: Path | None) -> dict[str, str]:
+    try:
+        data = json.loads(Path(path).read_text()) if path else {}
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {name: entry["kind"] for name, entry in data.items()
+            if isinstance(name, str) and isinstance(entry, dict) and isinstance(entry.get("kind"), str)}
+
+
+def solve_selection(eligible: list[tuple[str, int, int]], capacity: int) -> list[tuple[str, int, int]]:
+    """Binary MILP: maximize documented avoidable cost under protected capacity.
+
+    `eligible` is [(invoice_id, amount_cents, score_cents)]. Shared by `CashEngine.plan`
+    and the audit replay so both run the identical optimization.
+    """
+    if not eligible:
+        return []
+    result = milp(c=-np.array([c[2] for c in eligible], dtype=float),
+                  integrality=np.ones(len(eligible)),
+                  bounds=Bounds(np.zeros(len(eligible)), np.ones(len(eligible))),
+                  constraints=LinearConstraint(np.array([[c[1] for c in eligible]], dtype=float), -np.inf, capacity),
+                  options={"mip_rel_gap": 0.0})
+    if not result.success or result.x is None:
+        raise ValidationError(f"optimizer failed: {result.message}")
+    return [c for c, x in zip(eligible, result.x) if x > 0.5]
+
+
 def _terms(text: str) -> tuple:
     """Due date, late fee, operational loss, and discount terms as the engine parses them."""
     due = re.search(r"is due (\d{4}-\d{2}-\d{2})", text)
@@ -86,8 +116,11 @@ def _document_money(text: str, pattern: str) -> int:
 
 class CashEngine:
     def __init__(self, db_path: str | Path, documents_dir: Path = DATA_DIR / "documents", check_same_thread: bool = True,
-                 trust_path: Path | None = DATA_DIR / "sources.json"):
+                 trust_path: Path | None = DATA_DIR / "sources.json",
+                 document_reader: Callable[[str], str | None] | None = None):
         self.trust = _load_trust(trust_path)
+        self.kinds = _load_kinds(trust_path)
+        self.document_reader = document_reader
         self.db = sqlite3.connect(str(db_path), isolation_level=None, check_same_thread=check_same_thread)
         self.db.row_factory = sqlite3.Row
         self.documents_dir = documents_dir
@@ -162,6 +195,48 @@ class CashEngine:
             raise ValidationError("obligation would breach protected cash")
         self.db.execute("UPDATE state SET upcoming_obligation_cents=? WHERE id=1", (amount,))
 
+    def _document_text(self, document_id: str) -> str | None:
+        """Text of a source document, or None. Uses `document_reader` when the owner supplies one."""
+        if not isinstance(document_id, str) or not document_id or Path(document_id).name != document_id:
+            return None
+        if self.document_reader is not None:
+            return self.document_reader(document_id)
+        path = self.documents_dir / document_id
+        return path.read_text() if path.is_file() else None
+
+    def add_invoice(self, invoice_id: str, vendor: str, face_cents: int) -> dict:
+        if not isinstance(invoice_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", invoice_id):
+            raise ValidationError("invalid invoice id")
+        if not isinstance(vendor, str) or not vendor.strip() or len(vendor) > 200:
+            raise ValidationError("vendor must be a non-empty string")
+        face = _money(face_cents, "invoice face")
+        if face <= 0:
+            raise ValidationError("invoice face must be positive")
+        self.state()
+        try:
+            self.db.execute("INSERT INTO invoices VALUES (?,?,?,'outstanding')", (invoice_id, vendor.strip(), face))
+        except sqlite3.IntegrityError as exc:
+            raise ValidationError("duplicate invoice") from exc
+        return {"id": invoice_id, "vendor": vendor.strip(), "face_cents": face, "status": "outstanding"}
+
+    def update_policy(self, min_reserve_cents: int | None = None, max_single_payment_cents: int | None = None) -> dict:
+        if min_reserve_cents is None and max_single_payment_cents is None:
+            raise ValidationError("no policy change given")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            state = self.state()
+            reserve = state["reserve_cents"] if min_reserve_cents is None else _money(min_reserve_cents, "reserve")
+            limit = state["max_single_payment_cents"] if max_single_payment_cents is None else _money(max_single_payment_cents, "payment limit")
+            if state["cash_cents"] < reserve + state["upcoming_obligation_cents"]:
+                raise ValidationError("policy would breach protected cash")
+            self.db.execute("UPDATE state SET reserve_cents=?, max_single_payment_cents=? WHERE id=1", (reserve, limit))
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+        return {"min_reserve_cents": reserve, "max_single_payment_cents": limit,
+                "previous": {"min_reserve_cents": state["reserve_cents"], "max_single_payment_cents": state["max_single_payment_cents"]}}
+
     def apply_scenario(self, name: str, obligation_cents: int, cash_delta_cents: int = 0) -> dict:
         """Atomically set the upcoming obligation, add sandbox cash, and audit the change."""
         amount = _money(obligation_cents, "upcoming obligation")
@@ -196,9 +271,8 @@ class CashEngine:
         if not isinstance(other, str) or other == requirement.document_id or Path(other).name != other \
                 or self.document_trust(other) != "verified":
             return "unverified"
-        path = self.documents_dir / other
         try:
-            text = path.read_text() if path.is_file() else ""
+            text = self._document_text(other) or ""
         except OSError:
             return "unverified"
         claimed = (requirement.due_date, requirement.late_fee_cents, requirement.operational_loss_cents,
@@ -216,17 +290,17 @@ class CashEngine:
         self._candidate(invoice, requirement, state["as_of"])
         return self.trust_of(requirement)
 
-    def candidates(self, requirements: list[Requirement]) -> list[tuple[str, int, int]]:
-        """Per outstanding invoice: (invoice_id, payment amount, documented avoidable cost)."""
-        return self._candidates(requirements)
+    def candidates(self, requirements: list[Requirement], exclude: frozenset | set | tuple = ()) -> list[tuple[str, int, int]]:
+        """Per outstanding invoice (minus `exclude`): (invoice_id, payment amount, documented avoidable cost)."""
+        return self._candidates(requirements, exclude)
 
     def _candidate(self, invoice: dict, requirement: Requirement, as_of: str) -> tuple[int, int]:
         if requirement.invoice_id != invoice["id"]:
             raise ValidationError("requirement invoice does not match")
         if Path(requirement.document_id).name != requirement.document_id:
             raise ValidationError("invalid document ID")
-        document = self.documents_dir / requirement.document_id
-        if not document.is_file() or not requirement.evidence or requirement.evidence not in document.read_text():
+        document_text = self._document_text(requirement.document_id)
+        if document_text is None or not requirement.evidence or requirement.evidence not in document_text:
             raise ValidationError(f"missing source evidence for {invoice['id']}")
         if invoice["id"] not in requirement.evidence:
             raise ValidationError("evidence must identify its invoice")
@@ -263,9 +337,9 @@ class CashEngine:
         score = discount + (fee + loss if near_term else 0)
         return amount, score
 
-    def _candidates(self, requirements: list[Requirement]) -> list[tuple[str, int, int]]:
+    def _candidates(self, requirements: list[Requirement], exclude: frozenset | set | tuple = ()) -> list[tuple[str, int, int]]:
         state = self.state()
-        invoices = self.outstanding()
+        invoices = [i for i in self.outstanding() if i["id"] not in exclude]
         by_id = {r.invoice_id: r for r in requirements}
         if len(by_id) != len(requirements) or set(by_id) != {i["id"] for i in invoices}:
             raise ValidationError("exactly one requirement is needed per outstanding invoice")
@@ -275,35 +349,24 @@ class CashEngine:
             result.append((invoice["id"], amount, score))
         return result
 
-    def plan(self, requirements: list[Requirement]) -> Plan:
+    def plan(self, requirements: list[Requirement], exclude: frozenset | set | tuple = ()) -> Plan:
         state = self.state()
-        candidates = self._candidates(requirements)
+        candidates = self._candidates(requirements, exclude)
         capacity = max(0, state["cash_cents"] - state["reserve_cents"] - state["upcoming_obligation_cents"])
         eligible = [c for c in candidates if c[1] <= state["max_single_payment_cents"] and c[2] > 0]
-        if eligible:
-            # Binary MILP: maximize documented avoidable cost under protected capacity.
-            result = milp(c=-np.array([c[2] for c in eligible], dtype=float),
-                          integrality=np.ones(len(eligible)),
-                          bounds=Bounds(np.zeros(len(eligible)), np.ones(len(eligible))),
-                          constraints=LinearConstraint(np.array([[c[1] for c in eligible]], dtype=float), -np.inf, capacity),
-                          options={"mip_rel_gap": 0.0})
-            if not result.success or result.x is None:
-                raise ValidationError(f"optimizer failed: {result.message}")
-            chosen = [c for c, x in zip(eligible, result.x) if x > 0.5]
-        else:
-            chosen = []
+        chosen = solve_selection(eligible, capacity)
         plan = Plan(state["as_of"], state["cash_cents"], state["reserve_cents"],
                     state["upcoming_obligation_cents"], tuple((c[0], c[1]) for c in chosen),
                     sum(c[2] for c in chosen))
-        self.validate_plan(plan, requirements)
+        self.validate_plan(plan, requirements, exclude)
         return plan
 
-    def validate_plan(self, plan: Plan, requirements: list[Requirement]) -> None:
+    def validate_plan(self, plan: Plan, requirements: list[Requirement], exclude: frozenset | set | tuple = ()) -> None:
         state = self.state()
         if (plan.as_of, plan.cash_cents, plan.reserve_cents, plan.upcoming_obligation_cents) != (
             state["as_of"], state["cash_cents"], state["reserve_cents"], state["upcoming_obligation_cents"]):
             raise ValidationError("plan uses stale financial state")
-        candidates = {key: (amount, score) for key, amount, score in self._candidates(requirements)}
+        candidates = {key: (amount, score) for key, amount, score in self._candidates(requirements, exclude)}
         by_req = {r.invoice_id: r for r in requirements}
         seen = set()
         total = score_total = 0
@@ -323,7 +386,8 @@ class CashEngine:
         if plan.estimated_avoided_cost_cents != score_total:
             raise ValidationError("plan score does not match evidence")
 
-    def execute_plan(self, plan: Plan, requirements: list[Requirement], run_key: str) -> list[dict]:
+    def execute_plan(self, plan: Plan, requirements: list[Requirement], run_key: str,
+                     exclude: frozenset | set | tuple = ()) -> list[dict]:
         if not run_key or not isinstance(run_key, str):
             raise ValidationError("run key is required")
         self.db.execute("BEGIN IMMEDIATE")
@@ -335,7 +399,7 @@ class CashEngine:
                     raise ValidationError("idempotency key conflicts with a partial or different run")
                 self.db.execute("COMMIT")
                 return [dict(row) for row in existing]
-            self.validate_plan(plan, requirements)
+            self.validate_plan(plan, requirements, exclude)
             rows = []
             balance = plan.cash_cents
             for invoice_id, amount in plan.payments:
