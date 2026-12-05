@@ -7,7 +7,7 @@ dependencies = ["scipy>=1.13,<2"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]
-app = ["streamlit>=1.40,<2", "openai>=1.50,<3"]
+app = ["streamlit>=1.41,<2", "openai>=1.50,<3"]
 
 [build-system]
 requires = ["setuptools>=68"]
