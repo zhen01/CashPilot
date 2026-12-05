@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from html import escape
 import sys
 from pathlib import Path
 
@@ -12,12 +13,15 @@ if APP_DIR not in sys.path:
 import pandas as pd  # noqa: E402
 import streamlit as st  # noqa: E402
 
+import theme  # noqa: E402
 import wiring  # noqa: E402
 from cashpilot.engine import ValidationError  # noqa: E402
 from helpers import (  # noqa: E402
     MODE_BANNERS,
+    TRUST_LABELS,
     ReadOnlyView,
     cash_chart_rows,
+    connection_message,
     deferred_label,
     dollars,
     ledger_rows,
@@ -26,30 +30,52 @@ from helpers import (  # noqa: E402
     plan_is_current,
     requirement_trust,
     run_key_for,
-    trust_badge,
+    scrub,
+    scrub_obj,
     trust_map,
 )
 
-st.set_page_config(page_title="CashPilot", page_icon="💸", layout="wide")
+st.set_page_config(page_title="CashPilot", page_icon=None, layout="wide")
 
-MODE_COLORS = {"llm": "green", "replay": "blue", "stub": "orange"}
-KIND_ICONS = {
-    "thought": "💭",
-    "tool_call": "🔧",
-    "tool_result": "📄",
-    "requirement": "📌",
-    "warning": "⚠️",
-    "final": "✅",
+KIND_LABELS = {
+    "thought": "thought",
+    "tool_call": "tool call",
+    "tool_result": "result",
+    "requirement": "requirement",
+    "warning": "warning",
+    "final": "final",
 }
+PROVIDERS = ("OpenAI",)  # extension point: add providers here and branch in wiring.make_agent
 ss = st.session_state
+
+
+# --- credentials (session-only; never logged, cached, echoed or persisted) --------
+def key_widget() -> str:
+    return f"api_key_{ss.key_version}"
+
+
+def current_key() -> str:
+    return str(ss.get(key_widget(), "") or "").strip()
+
+
+def live_ready() -> bool:
+    """Live mode needs BYOK support, a key, and the light data-disclosure acknowledgement."""
+    return wiring.byok_available() and bool(current_key()) and bool(ss.get("ai_consent"))
+
+
+def safe(text) -> str:
+    return scrub(text, current_key())
 
 
 # --- session state -----------------------------------------------------------
 def _init() -> None:
     if "service" not in ss:
         ss.service, ss.service_backend = wiring.make_service()
-        ss.agent, ss.agent_backend = wiring.make_agent()
         ss.notices = []
+        ss.key_version = 0
+        ss.conn_status = None
+        ss.run_live_requested = False
+        ss.fallback_reason = ""
         _clear_flow()
 
 
@@ -63,10 +89,13 @@ def _clear_flow(keep_agent: bool = False) -> None:
         ss.requirements = []
         ss.agent_mode = None
         ss.agent_warnings = []
+        ss.agent_backend = None
+        ss.run_live_requested = False
+        ss.fallback_reason = ""
 
 
 def notify(level: str, message: str) -> None:
-    ss.notices.append((level, message))
+    ss.notices.append((level, safe(message)))
 
 
 def call(label: str, fn, *args):
@@ -135,23 +164,39 @@ def on_reset() -> None:
         notify("success", "Database reset to the seed data.")
 
 
+def on_key_edit() -> None:
+    ss.conn_status = None
+
+
+def on_test_connection() -> None:
+    key = current_key()
+    try:
+        result = wiring.check_connection(key, ss.get("ai_model"))
+        ss.conn_status = str(result.code)
+    except Exception:  # noqa: BLE001 - never surface raw exception text near a credential
+        ss.conn_status = "unknown"
+
+
+def on_clear_credentials() -> None:
+    ss.pop(key_widget(), None)  # drop the key from session state
+    ss.key_version += 1  # fresh, empty input widget
+    ss.ai_consent = False
+    ss.conn_status = None
+    _clear_flow()  # results of any live run are discarded; back to Offline Replay
+    notify("success", "Credentials cleared. CashPilot is back in Offline replay mode.")
+
+
 # --- rendering ---------------------------------------------------------------
 def event_line(event: dict) -> str:
-    icon = KIND_ICONS.get(event["kind"], "•")
     tool = f" `{event['tool']}`" if event.get("tool") else ""
     args = f" {event['arguments']}" if event.get("arguments") else ""
-    return f"{icon} **{event['kind']}**{tool}{args}: {event['content']}"
-
-
-def mode_badge(mode: str | None) -> None:
-    if mode:
-        st.markdown(f":{MODE_COLORS.get(mode, 'gray')}-badge[Agent mode: {mode}]")
+    return f"**{KIND_LABELS.get(event['kind'], event['kind'])}**{tool}{args}: {event['content']}"
 
 
 def expected_mode() -> str:
-    if ss.agent_backend == "stub":
+    if wiring.agent_kind() == "stub":
         return "stub"
-    return getattr(ss.agent, "mode", None) or "replay"
+    return "llm" if live_ready() else "replay"
 
 
 def trace_warnings() -> list[str]:
@@ -161,15 +206,21 @@ def trace_warnings() -> list[str]:
 
 def render_mode_banner() -> None:
     """Prominent agent-mode label; after a run it reflects what actually ran (the LLM can fall back)."""
-    mode = ss.agent_mode or expected_mode()
-    level, title, text = MODE_BANNERS.get(mode, ("info", mode.upper(), ""))
-    suffix = "" if ss.agent_mode else " (before the first run; the result will confirm)"
-    getattr(st, level)(f"**{title}**{suffix}: {text}")
-    if ss.agent_mode == "replay" and expected_mode() == "llm":
-        st.warning("The LLM was expected but the run fell back to offline replay. See the warnings below.")
+    if ss.agent_mode is None:
+        kind, title, text = MODE_BANNERS[expected_mode()]
+        theme.banner(kind, title, f" (before the first run) {text}")
+        return
+    if ss.run_live_requested and ss.agent_mode != "llm":
+        reason = ss.fallback_reason or "no reason was reported"
+        theme.banner("fallback", "Live LLM requested but fell back to Offline Replay", f": {reason}")
+        return
+    kind, title, text = MODE_BANNERS.get(ss.agent_mode, ("replay", ss.agent_mode.upper(), ""))
+    theme.banner(kind, title, f" {text}")
 
 
 def render_dashboard() -> None:
+    theme.eyebrow("Overview")
+    st.subheader("Financial position")
     ok, pos = call("Loading cash position", ss.service.get_cash_position)
     if not ok:
         return
@@ -190,36 +241,56 @@ def render_dashboard() -> None:
             st.info("All invoices are paid.")
 
 
+def start_agent():
+    """Build this session's agent: live only when ready, otherwise offline replay. Returns (agent, live_requested)."""
+    live = live_ready()
+    key = current_key() if live else None
+    try:
+        agent, backend = wiring.make_agent(api_key=key, model=ss.get("ai_model"))
+    except Exception as exc:  # noqa: BLE001
+        notify("warning", f"Could not start the live LLM agent ({type(exc).__name__}); using offline replay.")
+        ss.fallback_reason = "the LLM agent could not be started"
+        agent, backend = wiring.make_agent(api_key=None, model=None)
+    ss.agent_backend = backend
+    return agent, live
+
+
 def render_agent() -> None:
-    st.subheader("1. Investigate")
+    theme.eyebrow("Step 1")
+    st.subheader("Investigate")
     st.caption("The agent reads vendor documents through read-only tools and proposes requirements. "
                "It never computes amounts or moves money.")
     clicked = st.button("Run agent", key="run_agent", type="primary")
     area = st.container()
     if clicked:
-        ss.trace, ss.requirements, ss.agent_warnings = [], [], []
+        ss.trace, ss.requirements, ss.agent_warnings, ss.fallback_reason = [], [], [], ""
         _clear_flow(keep_agent=True)
+        key = current_key()
         with area:
             with st.status("Agent investigating…", expanded=True) as status:
-                live = st.container()
+                live_box = st.container()
+                agent, live = start_agent()
+                ss.run_live_requested = live
 
                 def on_event(event) -> None:
-                    ss.trace.append(event.to_dict())
-                    live.markdown(event_line(ss.trace[-1]))
+                    ss.trace.append(scrub_obj(event.to_dict(), key))
+                    live_box.markdown(event_line(ss.trace[-1]))
 
-                ok, result = call("Agent run", ss.agent.run, ReadOnlyView(ss.service), on_event)
+                ok, result = call("Agent run", agent.run, ReadOnlyView(ss.service), on_event)
                 if ok:
                     ss.requirements = list(result.requirements)
                     ss.agent_mode = result.mode
-                    ss.agent_warnings = list(result.warnings)
+                    ss.agent_warnings = [scrub(w, key) for w in result.warnings]
+                    if live and result.mode != "llm":
+                        ss.fallback_reason = (trace_warnings() or [ss.fallback_reason or "no reason was reported"])[0][:300]
                     status.update(label=f"Agent finished: {len(ss.requirements)} requirement(s) proposed",
                                   state="complete")
                 else:
+                    ss.agent_mode = "replay" if live else None
+                    ss.fallback_reason = ss.fallback_reason or "the LLM run failed"
                     status.update(label="Agent failed", state="error")
-            mode_badge(ss.agent_mode)
     elif ss.trace:
         with area:
-            mode_badge(ss.agent_mode)
             with st.expander(f"Agent trace ({len(ss.trace)} events)", expanded=False):
                 for event in ss.trace:
                     st.markdown(event_line(event))
@@ -228,26 +299,30 @@ def render_agent() -> None:
         st.markdown("**Agent warnings**")
         for warning in warnings:
             st.warning(warning)
-    st.caption(f"Agent backend: {ss.agent_backend}")
+    if ss.agent_backend:
+        st.caption(f"Agent backend: {ss.agent_backend}")
 
 
 def render_evidence() -> None:
+    theme.eyebrow("Evidence")
+    st.subheader("Documents and requirements")
     ok, documents = call("Loading documents", ss.service.list_documents)
     trust = trust_map(documents) if ok else {}
     if ok:
-        st.markdown("**Documents and trust**")
         st.caption("Verified documents come from the reviewed source registry. Anything else is unverified: "
                    "its claims are quarantined and never change a payment.")
         for d in documents:
-            level = "verified" if trust[d["document_id"]] == "verified" else "unverified"
-            st.markdown(f"`{d['document_id']}` · {d.get('title', '')} · {trust_badge(level)}")
+            level = trust[d["document_id"]]
+            st.markdown(f"`{escape(d['document_id'])}` · {escape(str(d.get('title', '')))} · "
+                        f"{theme.pill(level, TRUST_LABELS[level])}", unsafe_allow_html=True)
     if not ss.requirements:
         return
     st.markdown("**Evidence per requirement**")
     for r in ss.requirements:
         level = requirement_trust(r, trust)
         with st.container(border=True):
-            st.markdown(f"**{r.invoice_id}** · `{r.document_id}` · {trust_badge(level)}")
+            st.markdown(f"**{escape(r.invoice_id)}** · `{escape(r.document_id)}` · "
+                        f"{theme.pill(level, TRUST_LABELS[level])}", unsafe_allow_html=True)
             st.markdown(f"> {r.evidence}")
             terms = [f"due {r.due_date}", f"late fee {dollars(r.late_fee_cents)}",
                      f"operational loss {dollars(r.operational_loss_cents)}"]
@@ -261,7 +336,8 @@ def render_evidence() -> None:
 
 
 def render_plan() -> None:
-    st.subheader("2. Plan")
+    theme.eyebrow("Step 2")
+    st.subheader("Plan")
     st.button("Create plan", key="create_plan", on_click=on_plan, disabled=not ss.requirements,
               help=None if ss.requirements else "Run the agent first.")
     plan = ss.plan
@@ -290,14 +366,16 @@ def render_plan() -> None:
     st.markdown("**Before and after cash**")
     chart = pd.DataFrame(cash_chart_rows(plan)).set_index("Item")
     left, right = st.columns([3, 2])
-    left.bar_chart(chart, y="USD")
+    left.bar_chart(chart, y="USD", color="#0F362A")
     right.dataframe(chart.assign(USD=[dollars(round(v * 100)) for v in chart["USD"]]).rename(columns={"USD": "Amount"}))
 
     st.markdown("**Payments (what to pay and why)**")
     if plan["payments"]:
         for p in plan["payments"]:
+            level = p.get("trust") if p.get("trust") in TRUST_LABELS else "verified"
             with st.container(border=True):
-                st.markdown(f"**{p['invoice_id']}** · {p['vendor']} · {trust_badge(p.get('trust', 'verified'))}")
+                st.markdown(f"**{escape(p['invoice_id'])}** · {escape(p['vendor'])} · "
+                            f"{theme.pill(level, TRUST_LABELS[level])}", unsafe_allow_html=True)
                 st.markdown(payment_breakdown(p, discounts.get(p["invoice_id"])))
                 st.markdown(payment_reason(p))
                 st.caption(f"Source `{p['document_id']}`:")
@@ -317,15 +395,17 @@ def render_plan() -> None:
     if plan["deferred"]:
         for d in plan["deferred"]:
             with st.container(border=True):
-                badge = ":red-badge[unverified, ignored]" if d["reason"].lower().startswith("unverified source") else ""
-                st.markdown(f"**{d['invoice_id']}** · {d['vendor']} · {deferred_label(d['reason'])} {badge}")
+                badge = theme.pill("unverified", "unverified, ignored") if d["reason"].lower().startswith("unverified source") else ""
+                st.markdown(f"**{escape(d['invoice_id'])}** · {escape(d['vendor'])} · {deferred_label(d['reason'])} {badge}",
+                            unsafe_allow_html=True)
                 st.markdown(d["reason"])
     else:
         st.caption("Nothing deferred.")
 
 
 def render_execute() -> None:
-    st.subheader("3. Approve and execute")
+    theme.eyebrow("Step 3")
+    st.subheader("Approve and execute")
     plan = ss.plan
     approved = bool(plan) and ss.approved_plan_id == plan["plan_id"]
     cols = st.columns(2)
@@ -347,6 +427,7 @@ def render_execute() -> None:
 
 
 def render_ledger() -> None:
+    theme.eyebrow("Record")
     st.subheader("Ledger")
     ok, ledger = call("Loading ledger", ss.service.get_ledger)
     if ok:
@@ -356,9 +437,42 @@ def render_ledger() -> None:
             st.caption("No sandbox payments yet.")
 
 
+def render_ai_config() -> None:
+    theme.eyebrow("AI configuration")
+    available = wiring.byok_available()
+    st.selectbox("Provider", PROVIDERS, key="ai_provider", disabled=True)
+    st.text_input("OpenAI API key", type="password", key=key_widget(), on_change=on_key_edit,
+                  autocomplete="new-password", placeholder="sk-…", disabled=not available,
+                  help="Held only in this browser session's server memory. Never stored, logged or shared.")
+    models = wiring.supported_models() or ("not available",)
+    st.selectbox("Model", models, key="ai_model", disabled=not available)
+    st.checkbox("I understand synthetic documents are sent to OpenAI in live mode", key="ai_consent",
+                disabled=not available)
+    c1, c2 = st.columns(2)
+    c1.button("Test Connection", key="test_connection", on_click=on_test_connection,
+              disabled=not (available and current_key()))
+    c2.button("Clear credentials", key="clear_credentials", on_click=on_clear_credentials,
+              disabled=not (current_key() or ss.get("ai_consent")))
+    if ss.conn_status:
+        level, text = connection_message(ss.conn_status)
+        getattr(st, level)(text)
+    if live_ready():
+        st.markdown(theme.pill("live", "Live LLM mode"), unsafe_allow_html=True)
+        st.markdown('<div class="cp-side-note">The next run sends the synthetic vendor documents, invoice metadata and '
+                    'cash position the agent reads via tools to OpenAI. Synthetic data only; do not use real data. '
+                    'A test is recommended but not required. If the call fails, CashPilot falls back to offline replay '
+                    'and says so.</div>', unsafe_allow_html=True)
+    else:
+        st.markdown(theme.pill("replay", "Offline replay mode"), unsafe_allow_html=True)
+        note = ("Live LLM is not available in this build." if not available else
+                "Replay is deterministic and works with no key. Enter a key and tick the acknowledgement to switch to live mode.")
+        st.markdown(f'<div class="cp-side-note">{escape(note)}</div>', unsafe_allow_html=True)
+
+
 def render_sidebar() -> None:
     with st.sidebar:
-        st.header("Scenario")
+        render_ai_config()
+        theme.eyebrow("Scenario")
         ok, scenarios = call("Loading scenarios", ss.service.list_scenarios)
         if ok and scenarios:
             titles = {s["name"]: s for s in scenarios}
@@ -371,9 +485,9 @@ def render_sidebar() -> None:
 
 
 def main() -> None:
+    theme.inject()
     _init()
-    st.title("💸 CashPilot")
-    st.caption("An AI agent proposes, a deterministic engine decides, you approve. Sandbox only.")
+    theme.wordmark()
     banner_slot = st.container()
     notice_slot = st.container()
     render_sidebar()
