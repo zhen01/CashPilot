@@ -70,7 +70,8 @@ class CashPilotService:
                 path = Path(self._db_path)
                 for suffix in ("", "-wal", "-shm", "-journal"):
                     Path(str(path) + suffix).unlink(missing_ok=True)
-            engine = CashEngine(self._db_path, self._documents_dir, check_same_thread=False)
+            engine = CashEngine(self._db_path, self._documents_dir, check_same_thread=False,
+                            trust_path=self._data_dir / "sources.json")
             engine.seed(self._seed_path)
             self._engine = engine
             self._plans.clear()
@@ -135,7 +136,7 @@ class CashPilotService:
         for document_id in self._document_ids():
             text = (self._documents_dir / document_id).read_text()
             first = _sentences(text)[0] if text.strip() else document_id
-            result.append({"document_id": document_id, "title": first})
+            result.append({"document_id": document_id, "title": first, "trust": self.engine.document_trust(document_id)})
         return result
 
     def read_document(self, document_id: str) -> JsonDict:
@@ -236,9 +237,13 @@ class CashPilotService:
                     "invoice_id": iid, "vendor": invoice["vendor"], "face_cents": invoice["face_cents"],
                     "amount_cents": paid[iid], "discount_cents": invoice["face_cents"] - paid[iid],
                     "avoided_cost_cents": score, "document_id": req.document_id, "evidence": req.evidence,
+                    "trust": self.engine.trust_of(req),
                 })
                 continue
-            if amount > limit:
+            if self.engine.trust_of(by_req[iid]) == "unverified":
+                reason = (f"unverified source: {by_req[iid].document_id} is not in the reviewed source registry and no verified "
+                          "document corroborates it, so its claimed terms were ignored and the invoice is not prioritized.")
+            elif amount > limit:
                 reason = f"Over single-payment limit: {_usd(amount)} exceeds the {_usd(limit)} maximum."
             elif score <= 0:
                 reason = "No avoidable cost: no discount, near-term late fee, or operational loss is documented."
@@ -282,7 +287,7 @@ class CashPilotService:
                 discounts.append({
                     "invoice_id": invoice_id, "discount_cents": face[invoice_id] - amount,
                     "percent": req.discount_percent, "deadline": req.discount_deadline,
-                    "document_id": req.document_id, "evidence": req.evidence,
+                    "document_id": req.document_id, "evidence": req.evidence, "trust": self.engine.trust_of(req),
                 })
         discount_total = face_total - plan.total_cents
         paid = ", ".join(i for i, _ in plan.payments) or "no invoices"
