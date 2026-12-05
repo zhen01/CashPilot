@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Callable
+from time import perf_counter
 
 from ..contracts import AgentResult, ReadOnlyTools, TraceEvent
 from ..engine import Requirement
@@ -18,6 +19,7 @@ class ReplayAgent:
 
     def run(self, tools: ReadOnlyTools,
             on_event: Callable[[TraceEvent], None] | None = None) -> AgentResult:
+        started = perf_counter()
         tracer = Tracer(on_event)
         try:
             requirements = self.investigate(tools, tracer)
@@ -25,7 +27,9 @@ class ReplayAgent:
             tracer.warn(f"Replay agent stopped: {type(exc).__name__}: {exc}")
             requirements = []
         tracer.emit("final", f"Proposed {len(requirements)} requirement(s) for engine validation.")
-        return AgentResult(tuple(requirements), tuple(tracer.events), "replay", tuple(tracer.warnings))
+        return AgentResult(tuple(requirements), tuple(tracer.events), "replay", tuple(tracer.warnings),
+                           {"provider_requests": 0, "responses_with_usage": 0, "input_tokens": 0,
+                            "output_tokens": 0, "elapsed_ms": round((perf_counter()-started)*1000)})
 
     def investigate(self, tools: ReadOnlyTools, tracer: Tracer) -> list[Requirement]:
         dispatcher = ToolDispatcher(tools)

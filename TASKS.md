@@ -136,3 +136,14 @@ _Add a line: `[from stream] → [owner]: what and why`. Owners tick it off when 
 - [x] Invalidate prior approvals across financial state revisions; require explicit approval for replacement plans, including when financial state returns to its prior values.
 - [x] Show event provenance, recorded decision changes, Decision Passports and audit integrity in Trust Center.
 - [x] Full suite: 276 passed, 1 skipped (offline replay and mocked live mode; no live provider key required).
+
+## P1 — Decision Intelligence Lab (Lead integration)
+
+- [x] Current-state strategy benchmark with identical constraints and honest tie reporting.
+- [x] Force-invoice counterfactual and opportunity cost.
+- [x] Time-indexed MILP with daily liquidity validation and deadline-sensitive costs.
+- [x] Fixed-vs-adaptive stress scenarios, including explicit infeasible mandatory cash flows.
+- [x] Reviewed agent oracle, isolated replay benchmark and observed provider usage counters.
+- [x] Research-only workspace UI, no executable plan IDs or mutation of active sandbox state.
+- [x] Additive `AgentResult.usage` telemetry field (Lead approved); only numeric allowlisted usage reaches audit/session state.
+- [x] Full suite: 287 passed, 1 skipped; includes real-engine AppTest of all lab panels and preservation of an existing approved plan.

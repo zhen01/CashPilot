@@ -49,6 +49,7 @@ class AgentResult:
     trace: tuple[TraceEvent, ...]
     mode: Literal["llm", "replay"]
     warnings: tuple[str, ...] = ()
+    usage: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> JsonDict:
         return {
