@@ -1,0 +1,14 @@
+{
+  "as_of": "2026-12-05",
+  "cash_cents": 2500000,
+  "minimum_reserve_cents": 1000000,
+  "max_single_payment_cents": 1000000,
+  "upcoming_obligation_cents": 0,
+  "invoices": [
+    {"id": "CLOUD-001", "vendor": "Cloud infrastructure", "face_cents": 600000},
+    {"id": "LOG-001", "vendor": "Logistics provider", "face_cents": 450000},
+    {"id": "SOFT-001", "vendor": "Software vendor", "face_cents": 300000},
+    {"id": "MKT-001", "vendor": "Marketing agency", "face_cents": 500000},
+    {"id": "EQUIP-001", "vendor": "Office equipment", "face_cents": 400000}
+  ]
+}
