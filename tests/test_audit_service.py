@@ -222,7 +222,7 @@ def test_stale_and_unknown_plans_recorded(svc):
     with pytest.raises(ValidationError, match="run key"):
         svc.execute(view["plan_id"], "")
     codes = [e["error_code"] for e in svc.audit_events() if e["event_type"] == "execution_rejected"]
-    assert codes == ["stale_plan", "unknown_plan", "invalid_run_key"]
+    assert codes == ["plan_stale", "unknown_plan", "invalid_run_key"]
     assert len(svc.get_ledger()) == 3
 
 
