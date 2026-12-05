@@ -8,8 +8,8 @@ from cashpilot.agent import ReplayAgent
 from cashpilot.contracts import EVENT_TYPES, WORKFLOW_STATES, Treasury, Workflow
 from cashpilot.engine import ValidationError
 from cashpilot.workflow import WorkflowEngine
-from workflow_support import (EmptyAgent, FakeLLMAgent, NoContextAgent, RecordingAgent, audit_types, contract, make_service,
-                              paid_invoice_ids, transitions_in_audit)
+from workflow_support import (EmptyAgent, FakeLLMAgent, NoContextAgent, RecordingAgent, TamperingAgent, audit_types, contract,
+                              make_service, paid_invoice_ids, transitions_in_audit)
 
 BASELINE_PAYMENTS = ["CLOUD-001", "LOG-001", "SOFT-001"]
 VIEW_KEYS = {"workflow_id", "event_id", "event_type", "state", "run_id", "plan_id", "agent_mode", "llm_requested",
@@ -99,7 +99,8 @@ def test_happy_path_walks_every_state_and_pays_nothing(svc, wf):
     assert paid_invoice_ids(svc) == [] and cash(svc) == before + 50_000  # the event moved cash in; nothing was paid
     assert_history_matches_audit(svc, view)
     context = wf._agent.contexts[-1]
-    assert context["event"]["event_type"] == "customer_payment_received" and context["reuse"] is True
+    assert context["event"]["type"] == context["event"]["event_type"] == "customer_payment_received"
+    assert context["reuse"] is True
     types = audit_types(svc)
     assert types.index("workflow_event_received") < types.index("run_started") < types.index("plan_created")
     run_start = next(e for e in svc.audit_events() if e["event_type"] == "run_started")
@@ -111,6 +112,7 @@ def test_happy_path_walks_every_state_and_pays_nothing(svc, wf):
 # ----- every event type end to end ------------------------------------------------------------------------------
 
 def test_invoice_received_with_document(svc, wf):
+    go(wf, "customer_payment_received", {"amount_cents": 1_000, "reference": "warm-up"})  # a full investigation first
     payload = {"invoice_id": "NEW-001", "vendor": "New Vendor", "face_cents": 120_000,
                "document": {"document_id": "new_contract.md", "trust": "verified",
                             "text": contract("NEW-001", "2026-12-08", fee=100, loss=9_000)}}
@@ -135,6 +137,20 @@ def test_invoice_received_without_document_is_flagged_but_does_not_block_the_res
     assert "X-002" not in done["workflow"]["plan_summary"]["payments"]
 
 
+def test_focused_investigation_carries_over_requirements_and_widens_when_it_cannot(svc, wf):
+    new = {"invoice_id": "NEW-001", "vendor": "V", "face_cents": 50_000,
+           "document": {"document_id": "new_contract.md", "trust": "verified", "text": contract("NEW-001", "2026-12-08", loss=9_000)}}
+    first = go(wf, "invoice_received", new)["workflow"]  # nothing to carry over yet: the whole book is investigated
+    assert wf._agent.contexts[-1]["focus_invoice_ids"] is None and first["state"] == "awaiting_authorization"
+    second = go(wf, "invoice_received", {**new, "invoice_id": "NEW-002", "document": {
+        **new["document"], "document_id": "new2_contract.md", "text": contract("NEW-002", "2026-12-09")}})["workflow"]
+    assert wf._agent.contexts[-1]["focus_invoice_ids"] == ["NEW-002"]  # now only the new invoice is investigated
+    assert second["state"] == "awaiting_authorization"
+    covered = set(second["plan_summary"]["payments"]) | set(second["plan_summary"]["deferred"])
+    assert covered == {i["id"] for i in svc.list_outstanding_invoices()}  # carried requirements cover the rest
+    assert set(first["plan_summary"]["payments"]) <= set(second["plan_summary"]["payments"])
+
+
 def test_customer_payment_obligation_and_policy_events(svc, wf):
     start = cash(svc)
     done = go(wf, "customer_payment_received", {"amount_cents": 100_000, "reference": "R-7"})
@@ -152,6 +168,7 @@ def test_customer_payment_obligation_and_policy_events(svc, wf):
 
 
 def test_contract_updated_event(svc, wf):
+    go(wf, "customer_payment_received", {"amount_cents": 1_000, "reference": "warm-up"})
     text = (svc.read_document("cloud_contract.md")["text"]).replace("2026-12-06", "2026-12-07")
     done = go(wf, "contract_updated", {"document_id": "cloud_contract.md", "text": text})
     assert done["workflow"]["state"] == "awaiting_authorization"
@@ -680,3 +697,26 @@ def test_injected_clock_is_used_for_timestamps(svc):
     assert view["created_ts"].startswith("t") and all(h["ts"].startswith("t") for h in view["history"])
     stamps = [h["ts"] for h in view["history"]]
     assert stamps == sorted(stamps) and view["updated_ts"] == stamps[-1]
+
+
+def test_unsupported_claim_is_deferred_for_review_not_raised(svc):
+    engine = WorkflowEngine(svc, TamperingAgent("SOFT-001"))
+    view = go(engine, "customer_payment_received", {"amount_cents": 1_000, "reference": "a"})["workflow"]
+    assert view["state"] == "awaiting_authorization" and view["error"] is None
+    assert {n["invoice_id"]: n["code"] for n in view["needs_review"]} == {"SOFT-001": "unsupported_claim"}
+    assert "SOFT-001" not in view["plan_summary"]["payments"] and "SOFT-001" in view["plan_summary"]["deferred"]
+    engine.approve(view["workflow_id"], "alice")
+    engine.execute(view["workflow_id"])
+    assert "SOFT-001" not in paid_invoice_ids(svc) and paid_invoice_ids(svc)
+
+
+def test_passport_links_payments_back_to_the_business_event_and_workflow(svc, wf):
+    view = go(wf, "customer_payment_received", {"amount_cents": 1_000, "reference": "a"})["workflow"]
+    wf.approve(view["workflow_id"], "alice")
+    wf.execute(view["workflow_id"])
+    passport = svc.decision_passport(1)
+    assert passport["complete"] and passport["missing"] == []
+    assert passport["recorded"]["trigger"]["event_type"] == "workflow_event_received"
+    transitions = [e["inputs"]["to"] for e in passport["recorded"]["workflow"]]
+    assert transitions[:5] == ["investigating", "validating_evidence", "optimizing", "validating_policy", "awaiting_authorization"]
+    assert transitions[-3:] == ["executing", "reconciling", "completed"]

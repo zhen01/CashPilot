@@ -349,7 +349,7 @@ class WorkflowEngine:
                 return self._record_duplicate(row[0], key)
             event_id, now = uuid.uuid4().hex, self._now()
             stored = _redact(cleaned) if cleaned is not None else {"_invalid_payload": _text(_canonical(payload), 500)}
-            status, reason = ("rejected", f"invalid_payload: {invalid}") if invalid else ("pending", None)
+            status, reason = ("rejected", _text(f"invalid_payload: {invalid}")) if invalid else ("pending", None)
             self._db.execute(
                 "INSERT INTO events(event_id, event_type, payload, idempotency_key, source, status, reason, received_ts) "
                 "VALUES (?,?,?,?,?,?,?,?)",
@@ -603,17 +603,36 @@ class WorkflowEngine:
 
     # -- stage 1: investigate ------------------------------------------------------------------------------------
 
-    def _context(self, wf: JsonDict) -> JsonDict:
-        event = self._event(wf["event_id"])
+    def _focus(self, event: JsonDict) -> list[str] | None:
+        """Invoices the event can change the evidence of (None = everything)."""
         payload = event["payload"]
-        focus = None
         if event["event_type"] == "invoice_received":
-            focus = [payload["invoice_id"]]
-        elif isinstance(payload.get("text"), str):
+            return [payload["invoice_id"]]
+        if isinstance(payload.get("text"), str):
             text = payload["text"]
-            focus = [i["id"] for i in self._svc.list_outstanding_invoices() if i["id"] in text]
-        return {"event": {"event_id": event["event_id"], "event_type": event["event_type"],
-                          "payload": _strip_text(payload)}, "focus_invoice_ids": focus, "reuse": True}
+            return [i["id"] for i in self._svc.list_outstanding_invoices() if i["id"] in text] or None
+        return None
+
+    def _context(self, event: JsonDict, focus: list[str] | None) -> JsonDict:
+        return {"event": {"event_id": event["event_id"], "type": event["event_type"], "event_type": event["event_type"],
+                          "payload": _strip_text(event["payload"])}, "focus_invoice_ids": focus, "reuse": True}
+
+    def _carried_requirements(self, focus: list[str] | None, current_id: str) -> list[JsonDict]:
+        """Requirements from earlier workflows for invoices outside the agent's focus (newest wins).
+
+        A focused agent run only proposes requirements for the focus invoices. The rest are carried over; the
+        engine still re-verifies every excerpt verbatim at plan time, so a stale carry-over is deferred, not paid.
+        """
+        if not focus:
+            return []
+        carried: dict[str, JsonDict] = {}
+        rows = self._db.execute("SELECT data FROM workflows WHERE workflow_id != ? ORDER BY seq DESC LIMIT 25",
+                                (current_id,)).fetchall()
+        for (data,) in rows:
+            for req in json.loads(data)["_x"]["requirements"]:
+                if req["invoice_id"] not in focus:
+                    carried.setdefault(req["invoice_id"], req)
+        return list(carried.values())
 
     def _call_agent(self, tools: Any, context: JsonDict) -> Any:
         if _accepts_context(self._agent):
@@ -633,7 +652,12 @@ class WorkflowEngine:
         x.update(plan=None, fingerprint=None, execution=None, approval_event_id=None, requirements=[])
         self._transition(wf, "investigating", reason)
         try:
-            result = self._call_agent(self._svc.tools_for_run(run_id), self._context(wf))
+            focus = self._focus(event)
+            carried = self._carried_requirements(focus, wf["workflow_id"])
+            outstanding = {i["id"] for i in self._svc.list_outstanding_invoices()}
+            if focus and not outstanding <= set(focus) | {r["invoice_id"] for r in carried}:
+                focus, carried = None, []  # nothing to carry over for some invoice: investigate everything
+            result = self._call_agent(self._svc.tools_for_run(run_id), self._context(event, focus))
             self._svc.record_agent_result(run_id, result)
         except Exception as exc:
             return self._fail(wf, "agent_error", exc)
@@ -642,7 +666,8 @@ class WorkflowEngine:
         if wf["llm_requested"] and wf["agent_mode"] != "llm":
             warning = next((str(w) for w in getattr(result, "warnings", ()) if str(w).startswith(LLM_UNAVAILABLE)), None)
             wf["fallback_reason"] = _text(warning or "LLM requested but replay ran (no reason reported)")
-        x["requirements"] = [asdict(r) for r in getattr(result, "requirements", ()) if isinstance(r, Requirement)]
+        proposed = [asdict(r) for r in getattr(result, "requirements", ()) if isinstance(r, Requirement)]
+        x["requirements"] = proposed + [r for r in carried if r["invoice_id"] not in {p["invoice_id"] for p in proposed}]
         x["agent_warnings"] = [_text(w, 300) for w in getattr(result, "warnings", ())][:20]
         self._save(wf)
         return True
@@ -656,8 +681,11 @@ class WorkflowEngine:
 
     @staticmethod
     def _entries(blocking: list[JsonDict]) -> list[JsonDict]:
-        return [{"invoice_id": f.get("invoice_id"), "code": f.get("code"), "reason": _text(f.get("detail", ""), 300)}
-                for f in blocking]
+        seen: dict[tuple, JsonDict] = {}
+        for f in blocking:  # one entry per (invoice, code), even when several documents are involved
+            seen.setdefault((f.get("invoice_id"), f.get("code")),
+                            {"invoice_id": f.get("invoice_id"), "code": f.get("code"), "reason": _text(f.get("detail", ""), 300)})
+        return list(seen.values())
 
     def _validate_evidence(self, wf: JsonDict) -> bool:
         x = wf["_x"]
@@ -682,13 +710,19 @@ class WorkflowEngine:
 
     # -- stage 3: optimize ---------------------------------------------------------------------------------------
 
+    def _plan_kwargs(self) -> JsonDict:
+        try:
+            return {"defer_invalid": True} if "defer_invalid" in inspect.signature(self._svc.plan).parameters else {}
+        except (TypeError, ValueError):
+            return {}
+
     def _optimize(self, wf: JsonDict, excluding: frozenset[str], reason: str) -> bool:
         x = wf["_x"]
         self._transition(wf, "optimizing", reason)
         outstanding = {i["id"] for i in self._svc.list_outstanding_invoices()}
         reqs = [Requirement(**d) for d in x["requirements"] if d["invoice_id"] in outstanding and d["invoice_id"] not in excluding]
         try:
-            view = self._svc.plan(reqs, run_id=wf["run_id"])
+            view = self._svc.plan(reqs, run_id=wf["run_id"], **self._plan_kwargs())
         except ValidationError as exc:
             return self._to_review(wf, [f"plan rejected by the engine: {_text(exc)}"], self._entries(self._blocking()[0]))
         except Exception as exc:
