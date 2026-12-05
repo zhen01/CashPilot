@@ -147,6 +147,19 @@ class CashPilotService:
         with self._lock:
             return self._position(self.engine.state())
 
+    def research_snapshot(self, requirements: list[Requirement]):
+        """Read-only research snapshot; does not issue an executable plan or approval."""
+        from .intelligence import make_snapshot
+        with self._lock:
+            return make_snapshot(self.engine, requirements)
+
+    def evaluate_research(self, requirements: list[Requirement], trace: list[dict], mode: str,
+                          expected_selection: set[str] | None = None) -> JsonDict:
+        """Score an investigation against the reviewed synthetic oracle, read-only."""
+        from .evaluation import evaluate
+        with self._lock:
+            return evaluate(self.engine, requirements, trace, mode, self._data_dir / 'requirements.json', expected_selection)
+
     @staticmethod
     def _position(state: dict) -> JsonDict:
         cash, reserve, upcoming = state["cash_cents"], state["reserve_cents"], state["upcoming_obligation_cents"]
@@ -632,7 +645,10 @@ class CashPilotService:
                 "agent_completed", run_id=run_id, parent_event_id=run["event_id"], component="agent",
                 outputs={"mode": result.mode, "requirement_count": len(result.requirements),
                          "thought_count": kinds.get("thought", 0), "trace_event_counts": kinds,
-                         "warnings": [str(w) for w in result.warnings], "quarantined_claims": quarantined})
+                         "warnings": [str(w) for w in result.warnings], "quarantined_claims": quarantined,
+                         "usage": {k: v for k, v in getattr(result, 'usage', {}).items()
+                                   if k in ('provider_requests', 'responses_with_usage', 'input_tokens', 'output_tokens', 'elapsed_ms')
+                                   and type(v) is int and v >= 0}})
 
     def approve(self, plan_id: str, approver: str) -> JsonDict:
         if not isinstance(approver, str) or not approver.strip():

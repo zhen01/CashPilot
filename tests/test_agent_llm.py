@@ -1,5 +1,6 @@
 import json
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +23,22 @@ def investigation_script(requirements):
                      for i, d in enumerate(sorted({r.document_id for r in requirements}))]),
         final_json(requirements),
     ]
+
+
+def test_provider_usage_is_measured_not_estimated(tmp_path):
+    engine, tools = make_env(tmp_path)
+    script = investigation_script(load_requirements())
+    script[0].usage = SimpleNamespace(prompt_tokens=120, completion_tokens=15)
+    script[1].usage = SimpleNamespace(prompt_tokens=200, completion_tokens=30)
+    # Third response intentionally has no usage: mark coverage as partial.
+    result = LLMAgent(client=FakeClient(script), model='fake').run(tools)
+    assert result.usage['provider_requests'] == 3
+    assert result.usage['responses_with_usage'] == 2
+    assert result.usage['input_tokens'] == 320 and result.usage['output_tokens'] == 45
+    assert result.usage['elapsed_ms'] >= 0
+    # Existing serialized AgentResult shape stays backward compatible; audit records usage separately.
+    assert 'usage' not in result.to_dict()
+    engine.close()
 
 
 def test_build_agent_with_key_is_llm(monkeypatch):

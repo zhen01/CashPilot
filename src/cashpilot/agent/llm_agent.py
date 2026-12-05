@@ -6,6 +6,7 @@ from dataclasses import fields, replace
 import json
 import os
 import re
+from time import perf_counter
 from typing import Any, Callable
 
 from ..contracts import AgentResult, ReadOnlyTools, TraceEvent
@@ -112,13 +113,15 @@ class LLMAgent:
 
     def run(self, tools: ReadOnlyTools,
             on_event: Callable[[TraceEvent], None] | None = None) -> AgentResult:
+        started = perf_counter()
+        usage = {"provider_requests": 0, "responses_with_usage": 0, "input_tokens": 0, "output_tokens": 0}
         tracer = Tracer(on_event)
         documents: dict[str, str] = {}
         trust: dict[str, str] = {}
         try:
             client = self._get_client()
             tracer.secrets = _secrets_of(client)
-            requirements = self._loop(client, ToolDispatcher(tools), tracer, documents, trust)
+            requirements = self._loop(client, ToolDispatcher(tools), tracer, documents, trust, usage)
         except Exception as exc:  # LLM, network, or SDK failure: never raise into the UI
             if isinstance(exc, RuntimeError) and "no OpenAI API key" in str(exc):
                 tracer.warn("No OpenAI API key is configured, so the LLM is unavailable.")
@@ -137,10 +140,11 @@ class LLMAgent:
                 except Exception as exc:
                     tracer.warn(f"Fallback agent failed: {type(exc).__name__}: {exc}")
         tracer.emit("final", f"Proposed {len(requirements)} requirement(s) for engine validation.")
-        return AgentResult(tuple(requirements), tuple(tracer.events), mode, tuple(tracer.warnings))
+        usage["elapsed_ms"] = round((perf_counter()-started)*1000)
+        return AgentResult(tuple(requirements), tuple(tracer.events), mode, tuple(tracer.warnings), usage)
 
     def _loop(self, client: Any, dispatcher: ToolDispatcher, tracer: Tracer,
-              documents: dict[str, str], trust: dict[str, str]) -> list[Requirement] | None:
+              documents: dict[str, str], trust: dict[str, str], usage: dict[str, int]) -> list[Requirement] | None:
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": "Investigate all outstanding invoices and return the requirements JSON."},
@@ -152,7 +156,14 @@ class LLMAgent:
             kwargs: dict[str, Any] = {"model": self.model, "messages": messages}
             if not last:
                 kwargs.update(tools=TOOL_SCHEMAS, tool_choice="auto")
+            usage["provider_requests"] += 1
             response = client.chat.completions.create(**kwargs)
+            reported = _get(response, "usage")
+            prompt, completion = _get(reported, "prompt_tokens"), _get(reported, "completion_tokens")
+            if type(prompt) is int and type(completion) is int and min(prompt, completion) >= 0:
+                usage["responses_with_usage"] += 1
+                usage["input_tokens"] += prompt
+                usage["output_tokens"] += completion
             message = _get(_get(response, "choices")[0], "message")
             content = _get(message, "content") or ""
             calls = [] if last else list(_get(message, "tool_calls") or [])

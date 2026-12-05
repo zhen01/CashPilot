@@ -85,3 +85,19 @@ Every sandbox payment is traceable from the business event to the reconciled led
 ## Limits (MVP)
 
 Synthetic data only, whole invoices only, SQLite, single process, no real payment integration, risk figures are illustrative.
+
+## Decision Intelligence Lab (P1)
+
+Open **Decision Lab** in the default workspace. Use **Investigate for research** if no investigation exists yet. The lab is read-only: it revalidates terms through the engine and uses an immutable fingerprinted snapshot; simulated alternatives have no plan ID, approval or execution path.
+
+| Feature | What it does |
+|---|---|
+| Strategy benchmark | Same-snapshot due-date first, hold-all-cash, and actual CashPilot optimizer; compares expected avoidable cost, discounts, cash headroom and policy compliance. Ties are reported honestly. |
+| Counterfactual | Force one verified invoice under the same constraints and reoptimize the rest; show displaced invoices, opportunity cost or infeasibility. |
+| 30-day optimization | Time-indexed binary MILP, at most one settlement per invoice, daily protected-cash constraints, deadline-sensitive value and discounts. Optimize value first, number of settlements second, and later equivalent payment dates third. |
+| Stress testing | Base receipt on day 7, delayed receipt on day 21, or no receipt plus an unexpected day-10 expense. Compare reserve shortfall of the fixed base schedule with an independently optimized adaptive schedule. |
+| Agent evaluation | Current investigation versus reviewed terms and citations; four isolated replay regression cases (including post-settlement replanning); actual tool calls, latency, provider-reported tokens where available, optional cost estimate using user-entered rates. |
+
+Demo from the default synthetic state: today's due-date baseline ties CashPilot at $15,350 in estimated avoided cost. Force MKT-001 and the optimizer displaces LOG-001 at $2,900 opportunity cost. With the default forecast inputs ($6,000 receipt, $4,000 unexpected expense), the fixed base schedule would breach the protected floor by $3,350 under a delayed receipt and $7,350 under severe stress; adaptive schedules remain feasible in both. Larger mandatory outflows can make any schedule infeasible, which is flagged rather than recommending unsafe payments.
+
+Assumptions: all forecasts are hypothetical new cash flows, not posted transactions; current protected obligations remain reserved throughout; late fees and operational losses are estimated economic impact rather than separate cash debits. The 30-day planning model is distinct from the engine's current-day near-term scoring window. It has no bank feed, calibrated loss probability or production-grade settlement logic. Replanning assumes scenario knowledge and is not a guarantee under unknown future shocks. Agent replay tests are not live LLM accuracy evidence. Provider request/token counters are observed SDK responses, not a billing record; hidden retries, cache discounts and provider charges are excluded from estimates.

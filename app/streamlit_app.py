@@ -101,6 +101,7 @@ def _clear_flow(keep_agent: bool = False) -> None:
         ss.requirements = []
         ss.agent_mode = None
         ss.agent_warnings = []
+        ss.agent_usage = {}
         ss.agent_backend = None
         ss.run_live_requested = False
         ss.fallback_reason = ""
@@ -310,6 +311,9 @@ def investigate(trigger: str, on_event=None) -> bool:
     ss.requirements = list(result.requirements)
     ss.agent_mode = result.mode
     ss.agent_warnings = [scrub(w, key) for w in result.warnings]
+    ss.agent_usage = {k: v for k, v in getattr(result, 'usage', {}).items()
+                      if k in ('provider_requests', 'responses_with_usage', 'input_tokens', 'output_tokens', 'elapsed_ms')
+                      and type(v) is int and v >= 0}
     if live and result.mode != "llm":
         ss.fallback_reason = (trace_warnings() or [ss.fallback_reason or "no reason was reported"])[0][:300]
     return True

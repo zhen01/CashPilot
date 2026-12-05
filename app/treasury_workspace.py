@@ -13,11 +13,12 @@ from html import escape
 import pandas as pd
 import streamlit as st
 import streamlit_app as legacy
+import intelligence_lab
 
 from helpers import dollars
 
 ss = st.session_state
-PAGES = ("Overview", "Payments", "Agent Activity", "Trust Center", "Documents", "Settings")
+PAGES = ("Overview", "Payments", "Decision Lab", "Agent Activity", "Trust Center", "Documents", "Settings")
 
 CSS = """
 <style>
@@ -287,7 +288,7 @@ def main() -> None:
         st.caption(f"Service backend: {ss.service_backend}")
     banner = st.container()
     notices = st.container()
-    {"Overview": overview, "Payments": payments, "Agent Activity": activity,
+    {"Overview": overview, "Payments": payments, "Decision Lab": intelligence_lab.render, "Agent Activity": activity,
      "Trust Center": trust, "Documents": documents, "Settings": settings}[ss.workspace_page]()
     with banner:
         legacy.render_mode_banner()
