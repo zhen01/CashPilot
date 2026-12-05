@@ -508,4 +508,5 @@ def main() -> None:
     ss.notices = []
 
 
-main()
+if __name__ == "__main__":
+    main()
