@@ -92,6 +92,10 @@ hr { border-color: var(--cp-hair); }
 .cp-banner-replay { border-left-color: var(--cp-soft); }
 .cp-banner-stub { border-left-color: var(--cp-amber); background: rgba(183,121,31,.07); }
 .cp-banner-fallback { border-left-color: var(--cp-error); background: rgba(163,58,43,.06); }
+
+/* Decision passport: recorded events (solid) vs generated text (dashed, amber) */
+[class*="st-key-recorded_"] { border-left: 4px solid var(--cp-green) !important; }
+[class*="st-key-generated_"] { border: 1px dashed var(--cp-amber) !important; background: rgba(183,121,31,.06) !important; }
 </style>
 """
 
